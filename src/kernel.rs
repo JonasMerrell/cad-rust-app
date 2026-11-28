@@ -271,6 +271,37 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// What the model holds now, to carry on from later (see `Resume`). The shapes are shared, not copied:
+    /// features make new shapes rather than change the ones they are given.
+    fn save(&self) -> Saved {
+        Saved {
+            bodies: self.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect(),
+            frames: self.frames.clone(),
+            curves: self.curves.iter().map(|(f, s)| (*f, dup(s))).collect(),
+            tools: self.tools.iter().map(|(f, (v, op))| (*f, (v.iter().map(dup).collect(), *op))).collect(),
+            flats: self.flats.clone(),
+            sheet: self.sheet.clone(),
+            named: self.named.iter().map(|n| n.dup()).collect(),
+            updates: self.updates.borrow().clone(),
+            file_props: self.file_props.clone(),
+        }
+    }
+
+    /// A model of `doc` as `save` left one (of the same document up to there).
+    fn restore(doc: &'a Document, s: &Saved) -> Self {
+        let mut m = Model::new(doc);
+        m.bodies = s.bodies.iter().map(|b| Body { id: b.id, shape: dup(&b.shape) }).collect();
+        m.frames = s.frames.clone();
+        m.curves = s.curves.iter().map(|(f, x)| (*f, dup(x))).collect();
+        m.tools = s.tools.iter().map(|(f, (v, op))| (*f, (v.iter().map(dup).collect(), *op))).collect();
+        m.flats = s.flats.clone();
+        m.sheet = s.sheet.clone();
+        m.named = s.named.iter().map(|n| n.dup()).collect();
+        *m.updates.borrow_mut() = s.updates.clone();
+        m.file_props = s.file_props.clone();
+        m
+    }
+
     fn units(&self) -> Units {
         self.doc.units
     }
@@ -1786,18 +1817,120 @@ impl<'a> Model<'a> {
 
 // ------------------------------------------------------------------ rebuild
 
+/// A `Model`'s state after a feature (`Model::save`), with what `rebuild` had made of the features so far.
+struct Saved {
+    bodies: Vec<Body>,
+    frames: HashMap<FeatId, Frame>,
+    curves: Vec<(FeatId, Shape)>,
+    tools: HashMap<FeatId, (Vec<Shape>, BoolOp)>,
+    flats: Vec<FlatPattern>,
+    sheet: HashMap<BodyId, SheetInfo>,
+    named: Vec<naming::Named>,
+    updates: Vec<crate::doc::RefUpdate>,
+    file_props: HashMap<BodyId, FileProps>,
+}
+
+/// One document's last rebuild, feature by feature, so the next rebuild of it carries on after the features
+/// that haven't changed instead of building them all again (a script adds one feature at a time: without
+/// this every step rebuilds everything before it).
+///
+/// `steps[i]` is the hash of everything feature i's result depends on (the document's settings and features
+/// 0..=i, chained) with the model's state after it and what the rebuild reported up to there.
+struct Resume {
+    steps: Vec<(u64, Saved, Vec<FeatureStatus>, HashMap<FeatId, Frame>)>,
+}
+
+thread_local! {
+    /// The documents rebuilt last on this thread (a few, for the editor's Part Studios), most recent last.
+    /// Per thread: the saved shapes are shared with the models built from them, and meshing writes to them.
+    static RESUME: std::cell::RefCell<Vec<Resume>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MESHES: std::cell::RefCell<Option<Meshes>> = const { std::cell::RefCell::new(None) };
+}
+const RESUME_DOCS: usize = 4;
+
+/// `RCAD_NO_RESUME=1` rebuilds every feature every time (to compare).
+fn resume_enabled() -> bool {
+    std::env::var_os("RCAD_NO_RESUME").is_none_or(|v| v.is_empty() || v == "0")
+}
+
+/// The chained hashes of `doc`'s features (see `Resume`): what each one's result depends on.
+fn feature_hashes(doc: &Document, skip: &[FeatId]) -> Vec<u64> {
+    use std::hash::Hasher;
+    // the settings features are built with, without what doesn't change the geometry
+    let settings = Document { features: vec![], rollback: None, next_id: 0, notes: vec![], parts: Default::default(), decals: vec![], hidden_defaults: vec![], ..doc.clone() };
+    let mut h = crate::cam_sim_cache::Fnv::default();
+    h.write(serde_json::to_string(&settings).unwrap_or_default().as_bytes());
+    h.write(serde_json::to_string(skip).unwrap_or_default().as_bytes());
+    if crate::build_cache::derives(doc) {
+        // Derived features read the other Part Studios
+        if let Ok(st) = STUDIOS.lock() {
+            h.write(serde_json::to_string(&*st).unwrap_or_default().as_bytes());
+        }
+    }
+    doc.features
+        .iter()
+        .map(|f| {
+            h.write(serde_json::to_string(f).unwrap_or_default().as_bytes());
+            h.finish()
+        })
+        .collect()
+}
+
+/// A body's mesh from an earlier rebuild, kept while the body is the same shape (see `rebuild`): its mesh,
+/// whether it checked valid, and its faces' names with how many named faces there were then.
+struct KeptMesh {
+    shape: Shape,
+    mesh: BodyMesh,
+    valid: bool,
+    names: Option<(Vec<Option<crate::doc::FaceName>>, usize)>,
+}
+
+/// The last rebuild's meshes, with its feature hashes and how many faces had names after each feature
+/// (a kept face name holds only while the names it was looked up among are the same).
+#[derive(Default)]
+struct Meshes {
+    hashes: Vec<u64>,
+    named_after: Vec<usize>,
+    kept: Vec<KeptMesh>,
+}
+
 /// Rebuild the document up to its rollback bar. `skip` lists features to treat
 /// as failed without running (they crashed the kernel on an earlier attempt);
 /// `progress` is told which feature is about to run.
 pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)) -> RebuildResult {
-    let mut m = Model::new(doc);
     let mut out = RebuildResult::default();
     let end = doc.rollback_index();
-    for (i, f) in doc.features.iter().enumerate() {
+    let resume = resume_enabled();
+    let hashes = if resume { feature_hashes(doc, skip) } else { vec![] };
+    // carry on from the last feature that is as it was in an earlier rebuild of this document
+    let mut chain: Vec<(u64, Saved, Vec<FeatureStatus>, HashMap<FeatId, Frame>)> = vec![];
+    if resume {
+        RESUME.with_borrow_mut(|all| {
+            let same = |r: &Resume| r.steps.iter().zip(&hashes).take_while(|(s, h)| s.0 == **h).count();
+            if let Some((k, _)) = all.iter().enumerate().map(|(k, r)| (k, same(r))).filter(|x| x.1 > 0).max_by_key(|x| x.1) {
+                let n = same(&all[k]).min(end);
+                chain = all.remove(k).steps;
+                chain.truncate(n);
+            }
+        });
+    }
+    let start = chain.len();
+    let mut m = match chain.last() {
+        Some((_, saved, statuses, frames)) => {
+            out.features = statuses.clone();
+            out.frames = frames.clone();
+            Model::restore(doc, saved)
+        }
+        None => Model::new(doc),
+    };
+    for (i, f) in doc.features.iter().enumerate().skip(start) {
         // Sketch frames are needed for display even past the rollback bar.
         if i >= end || f.suppressed {
             if let Op::Sketch { plane, frame, .. } = &f.op {
                 out.frames.insert(f.id, m.frame_of(plane).unwrap_or(*frame));
+            }
+            if resume && i < end && chain.len() == i {
+                chain.push((hashes[i], m.save(), out.features.clone(), out.frames.clone()));
             }
             continue;
         }
@@ -1815,6 +1948,19 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             e
         };
         out.features.push(FeatureStatus { id: f.id, error });
+        if resume && chain.len() == i {
+            chain.push((hashes[i], m.save(), out.features.clone(), out.frames.clone()));
+        }
+    }
+    let named_after: Vec<usize> = chain.iter().map(|c| c.1.named.len()).collect();
+    if resume {
+        RESUME.with_borrow_mut(|all| {
+            all.push(Resume { steps: chain });
+            let n = all.len();
+            if n > RESUME_DOCS {
+                all.drain(..n - RESUME_DOCS);
+            }
+        });
     }
     out.frames.extend(m.frames.iter().map(|(k, v)| (*k, *v)));
     // sketches whose plane is gone still show where they were (they carry the error)
@@ -1824,22 +1970,60 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
         }
     }
     out.refs = m.updates.take();
+    // bodies that are the same shapes as in the last rebuild (a resumed rebuild keeps them) keep their meshes
+    let last = if resume { MESHES.with_borrow_mut(|k| k.take()).unwrap_or_default() } else { Meshes::default() };
+    // the faces named the same in both rebuilds: those of the features they have in common
+    let common = last.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count().min(last.named_after.len()).min(named_after.len());
+    let same_names = common.checked_sub(1).map(|j| last.named_after[j]).unwrap_or(0);
+    let mut kept = last.kept;
+    let mut keep = vec![];
     for (i, b) in m.bodies.iter().enumerate() {
-        let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
-        if let Ok(mut mesh) = mesh_body(&b.shape) {
+        let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
+        let (mesh, valid, names) = match old {
+            Some(k) => (Ok(k.mesh), k.valid, k.names),
+            None => {
+                let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
+                let mesh = mesh_body(&b.shape);
+                // the triangles stay with the faces: drop them (as ex_mesh would), so that what later features
+                // read off this shape is what they read off it in a rebuild from scratch
+                if resume && unique_faces(&b.shape).len() < 1500 {
+                    ffi::extra::ex_clean_mesh(&b.shape.inner);
+                }
+                (mesh, valid, None)
+            }
+        };
+        if let Ok(mut mesh) = mesh {
             mesh.surface = solids_of(&b.shape).is_empty();
             mesh.id = b.id;
             mesh.from_file = m.file_props.get(&b.id).cloned();
             out.issues.extend(check_body(&b.shape, &mesh, valid));
             mesh.name = if mesh.surface { format!("Surface {}", i + 1) } else { format!("Part {}", i + 1) };
-            // face names, for what refers to the part from outside the Part Studio (mate connectors)
+            // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
+            // only ever added to the names, so a face named before keeps its name and only the unnamed ones
+            // need looking for among those added since
+            let mut names_now = None;
             if mesh.faces.len() <= 600 {
-                for (f, info) in unique_faces(&b.shape).iter().zip(mesh.faces.iter_mut()) {
-                    info.name = m.face_name_of(f);
+                let faces = unique_faces(&b.shape);
+                let (mut names, from) = names.filter(|n| n.1 <= same_names).unwrap_or_else(|| (vec![None; faces.len()], 0));
+                names.resize(faces.len(), None);
+                for (f, n) in faces.iter().zip(names.iter_mut()) {
+                    if n.is_none() {
+                        *n = m.face_name_since(f, from);
+                    }
                 }
+                for (info, n) in mesh.faces.iter_mut().zip(&names) {
+                    info.name = n.clone();
+                }
+                names_now = Some((names, m.named_count()));
+            }
+            if resume {
+                keep.push(KeptMesh { shape: dup(&b.shape), mesh: mesh.clone(), valid, names: names_now });
             }
             out.bodies.push(mesh);
         }
+    }
+    if resume {
+        MESHES.set(Some(Meshes { hashes, named_after, kept: keep }));
     }
     out.flats = std::mem::take(&mut m.flats);
     for (fid, s) in &m.curves {
@@ -2919,6 +3103,66 @@ mod feature_tests {
         assert!((r.bodies[0].volume - want).abs() < 1.0, "volume {} want {want}", r.bodies[0].volume);
         // the hole wall is one cylindrical face (no seam split)
         assert_eq!(r.bodies[0].faces.len(), 7);
+    }
+
+    /// Forget what earlier rebuilds on this thread left to carry on from (a rebuild from scratch).
+    fn forget_resume() {
+        RESUME.with_borrow_mut(|r| r.clear());
+        MESHES.set(None);
+    }
+
+    /// A rebuild that carries on from the last one (features added one at a time, then an early one edited,
+    /// then the rollback bar moved) gives exactly what a rebuild from scratch gives.
+    #[test]
+    fn resumed_rebuilds_match_rebuilds_from_scratch() {
+        let same = |doc: &Document, what: &str| {
+            let resumed = rebuild(doc, &[], |_| {});
+            forget_resume();
+            let fresh = rebuild(doc, &[], |_| {});
+            ok(&fresh);
+            assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap(), "{what}");
+            // back to carrying on from this document
+            rebuild(doc, &[], |_| {});
+            resumed
+        };
+        forget_resume();
+        let mut doc = Document::default();
+        let s1 = rect_sketch(&mut doc, 40.0, 20.0);
+        same(&doc, "a sketch");
+        let e1 = extrude(&mut doc, s1, [5.0, 5.0], "10", EndType::Blind, BoolOp::New);
+        same(&doc, "one body");
+        let s2 = rect_sketch(&mut doc, 10.0, 10.0);
+        extrude(&mut doc, s2, [5.0, 5.0], "25", EndType::Blind, BoolOp::New);
+        same(&doc, "two bodies");
+        let mut s = Sketch::default();
+        let c = s.add_point(DVec2::new(20.0, 10.0));
+        s.add_curve(Geom::Circle { c, r: 5.0 }, false);
+        let top = Ref::Face { point: [20.0, 10.0, 10.0], normal: [0.0, 0.0, 1.0], name: Default::default() };
+        let s3 = doc.insert("Sketch 3".into(), Op::Sketch { plane: top, sketch: s, frame: Frame::TOP });
+        extrude(&mut doc, s3, [20.0, 10.0], "10", EndType::ThroughAll, BoolOp::Remove);
+        let r = same(&doc, "a cut");
+        assert_eq!(r.bodies.len(), 2);
+        let mut f = Op::new_default("fillet").unwrap();
+        if let Op::Fillet { edges, radius, .. } = &mut f {
+            edges.push(Ref::Edge { point: [40.0, 20.0, 5.0], name: Default::default() });
+            *radius = "3".into();
+        }
+        doc.insert("Fillet".into(), f);
+        let r = same(&doc, "a fillet");
+        // the names stored back hold the refs to the faces as they were made
+        doc.apply_ref_updates(&r.refs);
+        same(&doc, "refs stored back");
+        // an early feature edited: everything after it is built again
+        if let Some(Op::Extrude { depth, .. }) = doc.feature_mut(e1).map(|f| &mut f.op) {
+            *depth = "12".into();
+        }
+        let r = same(&doc, "an early edit");
+        assert!(r.bodies.iter().any(|b| (b.bbox[1][2] - 12.0).abs() < 1e-6), "the edit took");
+        doc.rollback = Some(3);
+        same(&doc, "rolled back");
+        doc.rollback = None;
+        same(&doc, "rolled forward");
+        forget_resume();
     }
 
     #[test]
