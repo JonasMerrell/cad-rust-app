@@ -47,6 +47,13 @@ pub struct Named {
     surf: Surf,
 }
 
+impl Named {
+    /// Another handle on the same face (for `kernel::Resume`).
+    pub(crate) fn dup(&self) -> Named {
+        Named { name: self.name.clone(), face: Face::from_face(&self.face.inner), surf: self.surf }
+    }
+}
+
 /// The surface a face lies on, and a point inside the face.
 #[derive(Clone, Copy, Debug)]
 pub struct Surf {
@@ -294,6 +301,17 @@ impl Model<'_> {
     pub(super) fn face_name_of(&self, f: &Face) -> Option<FaceName> {
         let s = surf_of(f)?;
         self.named.iter().find(|m| overlap(&s, f, &m.surf, &m.face)).map(|m| m.name.clone())
+    }
+
+    /// As `face_name_of`, among the faces named from `from` on (the face had none among those before).
+    pub(super) fn face_name_since(&self, f: &Face, from: usize) -> Option<FaceName> {
+        let s = surf_of(f)?;
+        self.named.iter().skip(from).find(|m| overlap(&s, f, &m.surf, &m.face)).map(|m| m.name.clone())
+    }
+
+    /// How many faces have names.
+    pub(super) fn named_count(&self) -> usize {
+        self.named.len()
     }
 
     /// Names of the two faces edge `e` of body `bi` joins, when both have one.

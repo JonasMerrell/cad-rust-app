@@ -26,8 +26,22 @@ token as the Capture app). Standard library only.
                                             starts a request: {"job", "chat_id"}
     GET  /api/jobs/<job>?after=N            events after N (waits up to 25 s for new ones)
     POST /api/jobs/<job>/stop
+    POST /api/doc/<id>/feature              {"studio"?, "id", "params"?: {key: value}, "suppressed"?, "keep"?}: change a
+                                            feature's values (the tree's "params"); a change that makes a feature
+                                            fail is undone (422, "new_errors") unless keep; 200 {"tree", "errors"}
+    POST /api/doc/<id>/rollback             {"studio"?, "at": n|null}: build only the first n features (null: all)
     POST /api/doc/<id>/sync                 commit (when the project commits on save) and sync with GitHub
     POST /api/doc/<id>/resolve              {"keep": "mine"|"theirs"} after a sync that couldn't combine both sides
+
+    GET  /api/doc/<id>/content              the document file itself, with its sha256 as ETag
+                                            (If-None-Match with that etag: 304 while it is unchanged)
+    PUT  /api/doc/<id>/content              save it back: If-Match "<etag>" of the copy it was made
+                                            from, refused with 412 (and the etag here) when this copy
+                                            changed since; ?copy=<name> saves a new document beside it
+    GET  /api/doc/<id>/files                its chats (.rcad-chats) and its folder's build cache
+                                            entries (.rcad-cache), each with size, mtime and etag
+    GET  /api/doc/<id>/files/<dir>/<file>   one of those; PUT one of its chats (If-Match, or
+                                            If-None-Match: * for a new one)
 
     GET  /api/github                        the GitHub account rCAD on netdash is signed in with
     POST /api/github/login                  start signing in: {"user_code", "verification_uri", "expires_in", "interval"}
@@ -36,6 +50,10 @@ token as the Capture app). Standard library only.
     GET  /api/github/repos                  the account's repositories, rCAD projects first; each with
                                             "doc" (its document id) when a copy is already on netdash
     POST /api/github/clone                  {"url"}: clone into the first project folder: {"id"}
+
+The /content and /files routes are how desktop rCAD on another computer on the network opens
+and saves the documents kept here (src/remote.rs). A save into a git project is committed and
+synced like a phone chat's change.
 
 GitHub goes through `rcad github` (src/github_cli.rs), the editor's own sign-in and git code, so
 the token stays on netdash and signing in here signs the editor in too. After a phone chat changes
@@ -88,10 +106,19 @@ PHONE_TRIANGLES = 750_000
 # pages at least this big go out gzipped (a big assembly's page is half the size)
 GZIP_MIN = 64 * 1024
 MODELS = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+# Gemini through Google's Antigravity CLI (agy, signed in on netdash with a Google account): the
+# phone's choice -> agy model id ("" its default). The Gemini CLI no longer takes personal accounts.
+ANTIGRAVITY_MODELS = {"agy": "", "agy-neon": "gemini-4-neon-high", "agy-flash": "gemini-3.8-flash-medium"}
 # photos with a chat request: how many, and how big each may be (the app sends ~1600 px JPEGs)
 MAX_IMAGES = 6
 MAX_IMAGE_BYTES = 8 << 20
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+# a document's own files desktop rCAD on another computer may read (and, for chats, write): by
+# folder beside the document, the file names allowed there
+SIDE_DIRS = {".rcad-chats": r"[A-Za-z0-9-]{1,64}(\.context)?\.json", ".rcad-cache": r"[0-9a-f]{16}\.json\.gz"}
+# biggest upload: a document carries its imported STEP and mesh files inside it
+MAX_UPLOAD = 512 << 20
+CHATS_IGNORE = "# rCAD's Claude chats: kept on this computer, not in version control\n*\n"
 
 
 def default_roots():
@@ -120,6 +147,47 @@ def find_rcad(explicit=None):
 
 def doc_id(root_index, rel):
     return f"{root_index}-" + base64.urlsafe_b64encode(rel.encode()).decode().rstrip("=")
+
+
+def keep_mode(tmp, like):
+    """Give an upload (made 0600 by mkstemp) the permissions of the file it replaces or sits beside,
+    else the usual ones for a new file."""
+    try:
+        mode = os.stat(like).st_mode & 0o777
+    except (OSError, TypeError):
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+
+
+def check_doc(path):
+    """Why the file at `path` isn't an rCAD document, or None."""
+    if not is_doc(path):
+        return "that isn't an rCAD document"
+    try:
+        with open(path, "rb") as f:
+            v = json.load(f)
+    except (OSError, ValueError) as e:
+        return f"the document isn't valid JSON: {e}"
+    return None if isinstance(v, dict) else "that isn't an rCAD document"
+
+
+def check_chat(path, doc_name):
+    """Why the file at `path` isn't a chat file of the document `doc_name`, or None."""
+    try:
+        with open(path, "rb") as f:
+            v = json.load(f)
+    except (OSError, ValueError):
+        return "a chat file isn't valid JSON"
+    if not isinstance(v, dict):
+        return "a chat file isn't an object"
+    if "lines" in v and v.get("document") != doc_name:
+        return "that chat belongs to another document"
+    return None
 
 
 def is_doc(path):
@@ -185,6 +253,91 @@ def feature_detail(op):
     return " · ".join(out)
 
 
+# feature values the phone can change, as the editor's feature dialogs show them. A string param is
+# an expression (a number, or using variables) unless it is one of these choices.
+CHOICES = {
+    "op": [("new", "New part"), ("add", "Add"), ("remove", "Cut"), ("intersect", "Intersect")],
+    "end": [("blind", "Blind"), ("symmetric", "Symmetric"), ("through_all", "Through all"), ("up_to_next", "Up to next")],
+    "hole_type": [("simple", "Simple"), ("counterbore", "Counterbore"), ("countersink", "Countersink")],
+    ("revolve", "mode"): [("full", "Full"), ("one", "One direction"), ("symmetric", "Symmetric")],
+    ("surfaceRevolve", "mode"): [("full", "Full"), ("one", "One direction"), ("symmetric", "Symmetric")],
+    ("chamfer", "mode"): [("equal", "Equal distances"), ("two", "Two distances"), ("angle", "Distance and angle")],
+    ("transform", "mode"): [("translate", "Move"), ("rotate", "Rotate")],
+    ("boolean", "kind"): [("union", "Union"), ("subtract", "Subtract"), ("intersect", "Intersect")],
+}
+LABELS = {
+    "depth2": "Second depth", "second": "Second direction", "opposite": "Opposite direction", "op": "Result",
+    "end": "End", "draft": "Draft angle", "end_radius": "End radius", "variable": "Variable radius",
+    "distance2": "Second distance", "cb_depth": "Counterbore depth", "cb_diameter": "Counterbore diameter",
+    "cs_angle": "Countersink angle", "cs_diameter": "Countersink diameter", "hole_type": "Hole type",
+    "through": "Through all", "count2": "Second count", "spacing2": "Second spacing", "keep_tools": "Keep tools",
+    "k_factor": "K-factor", "left": "Left-handed", "flip": "Flip", "copy": "Keep the original", "ruled": "Ruled",
+    "align": "Turn with the curve", "kind": "Pattern", "mode": "Mode", "turns": "Turns", "pitch": "Pitch",
+}
+# strings that aren't values (imports and scripts keep data and names in them)
+NOT_PARAMS = {"type", "name", "format", "step", "data", "script", "refs_kind", "text", "font"}
+NO_PARAM_TYPES = {"sketch", "import", "custom"}
+
+
+def _shown(t, op, k):
+    """Whether param k matters with the feature's other settings (the dialogs hide the rest)."""
+    end, mode = op.get("end"), op.get("mode")
+    if k in ("depth2",):
+        return bool(op.get("second"))
+    if k == "depth" and t == "extrude":
+        return end in (None, "blind", "symmetric")
+    if k == "end_radius":
+        return bool(op.get("variable"))
+    if t == "chamfer" and k == "distance2":
+        return mode == "two"
+    if t == "chamfer" and k == "angle":
+        return mode == "angle"
+    if t == "hole":
+        if k.startswith("cb_"):
+            return op.get("hole_type") == "counterbore"
+        if k.startswith("cs_"):
+            return op.get("hole_type") == "countersink"
+        if k == "depth":
+            return not op.get("through")
+    if t == "transform":
+        return not ((k == "distance" and mode == "rotate") or (k == "angle" and mode != "rotate"))
+    if t == "revolve" and k == "angle":
+        return mode != "full"
+    if k in ("count2", "spacing2"):
+        return op.get("second") is not None
+    return True
+
+
+def feature_params(op):
+    """A feature's values the phone can edit: [{key, label, kind: expr|bool|choice, value, choices}]."""
+    t = op.get("type", "")
+    if t in NO_PARAM_TYPES:
+        return []
+    out = []
+    for k, v in op.items():
+        if k in NOT_PARAMS or isinstance(v, (list, dict)) or v is None or not _shown(t, op, k):
+            continue
+        label = LABELS.get(k) or k.replace("_", " ").capitalize()
+        ch = CHOICES.get((t, k)) or CHOICES.get(k)
+        if t == "boolean" and k == "kind":
+            ch = CHOICES[("boolean", "kind")]
+        elif k in ("kind", "mode") and not ch:
+            continue  # what a pattern copies, or how a plane is placed: needs picks, ask Claude
+        if isinstance(v, bool):
+            out.append({"key": k, "label": label, "kind": "bool", "value": v})
+        elif ch:
+            choices = [list(c) for c in ch]
+            if v not in [c[0] for c in ch]:
+                choices.append([v, str(v).replace("_", " ").capitalize()])  # up to a face: kept, not offered
+            out.append({"key": k, "label": label, "kind": "choice", "value": v, "choices": choices})
+        elif isinstance(v, (str, int, float)):
+            out.append({"key": k, "label": label, "kind": "expr", "value": str(v)})
+    # the main size first, as the editor's dialogs do
+    first = [k for k in SHOWN_PARAMS if k not in ("op", "end")]
+    out.sort(key=lambda p: (p["kind"] != "expr", first.index(p["key"]) if p["key"] in first else len(first)))
+    return out
+
+
 def feature_tree(doc):
     """One Part Studio's feature list, rollback bar and variables, for the phone's tree."""
     if not isinstance(doc, dict):
@@ -199,6 +352,7 @@ def feature_tree(doc):
             "name": f.get("name", ""),
             "type": op.get("type", ""),
             "detail": feature_detail(op),
+            "params": feature_params(op),
             "suppressed": bool(f.get("suppressed")),
             "hidden": bool(f.get("hidden")),
         })
@@ -255,6 +409,7 @@ class Projects:
         self.busy = {}  # doc path -> job id
         self.lock = threading.Lock()
         self.info_cache = {}  # path -> (mtime, size, info)
+        self.hash_cache = {}  # path -> (mtime, size, sha256) for etags
         self.export_locks = {}
         self.building = {}  # cache key -> start time, for background builds
         self.build_done = {}  # cache key -> Event set when its background build ends
@@ -413,7 +568,7 @@ class Projects:
 
     # ---------------------------------------------------------------- viewer
 
-    def _run_script(self, rcad, steps, cwd, timeout, results=None, stderr_path=None):
+    def _run_script(self, rcad, steps, cwd, timeout, results=None, stderr_path=None, stop_on_error=False):
         """Run tool calls with `rcad run`; an error text, or None. `results` (a list) gets each step's result.
         With `stderr_path`, rcad's progress lines go to that file as they come."""
         # rCAD's kernel gives up on one Part Studio after 10 minutes unless told otherwise: let a
@@ -429,7 +584,8 @@ class Projects:
                     r = subprocess.run([rcad, "run", sp], cwd=cwd, stdout=subprocess.PIPE, stderr=ef, text=True, timeout=timeout, env=env)
                 r.stderr = _tail(stderr_path, 2000)
             else:
-                r = subprocess.run([rcad, "run", sp], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+                cmd = [rcad, "run", "--stop-on-error", sp] if stop_on_error else [rcad, "run", sp]
+                r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             return "rcad took too long"
         except OSError as e:
@@ -719,11 +875,17 @@ class Projects:
                 cmd += ["--chat", str(cid)]
             if isinstance(body.get("studio"), int) and body["studio"] >= 0:
                 cmd += ["--studio", str(body["studio"])]
-            model = MODELS.get(str(body.get("model") or ""), self.model)
-            if model:
-                cmd += ["--model", model]
-            if self.auth:
-                cmd += ["--auth", self.auth]
+            choice = str(body.get("model") or "")
+            if choice in ANTIGRAVITY_MODELS:
+                cmd += ["--auth", "antigravity"]
+                if ANTIGRAVITY_MODELS[choice]:
+                    cmd += ["--model", ANTIGRAVITY_MODELS[choice]]
+            else:
+                model = MODELS.get(choice, self.model)
+                if model:
+                    cmd += ["--model", model]
+                if self.auth:
+                    cmd += ["--auth", self.auth]
             if body.get("effort") in EFFORTS:
                 cmd += ["--effort", body["effort"]]
             try:
@@ -836,6 +998,253 @@ class Projects:
         if self._git_root(os.path.dirname(path), self.roots[int(did.split("-", 1)[0])]):
             threading.Thread(target=self.github, args=(["sync", "--doc", path, "--message", "A note from the rCAD phone app"], 180), daemon=True).start()
         return 200, res
+
+    # ---------------------------------------------------------------- files (desktop rCAD on another computer)
+
+    def etag(self, path):
+        """The sha256 of a file (hex), kept while its mtime and size stay the same; None if it is gone."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        hit = self.hash_cache.get(path)
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            return hit[2]
+        h = hashlib.sha256()
+        try:
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return None
+        self.hash_cache[path] = (st.st_mtime_ns, st.st_size, h.hexdigest())
+        return h.hexdigest()
+
+    def side_file(self, path, rel):
+        """The path of one of a document's own files (`.rcad-chats/<name>` or `.rcad-cache/<name>`
+        in its folder), or None: nothing else is reachable, and nothing outside that folder."""
+        parts = (rel or "").split("/")
+        if len(parts) != 2 or parts[0] not in SIDE_DIRS or not re.fullmatch(SIDE_DIRS[parts[0]], parts[1]):
+            return None
+        folder = os.path.dirname(path)
+        d = os.path.join(folder, parts[0])
+        if os.path.islink(d) or (os.path.exists(d) and not os.path.isdir(d)):
+            return None
+        f = os.path.join(d, parts[1])
+        if os.path.islink(f) or os.path.realpath(f) != os.path.join(os.path.realpath(folder), parts[0], parts[1]):
+            return None
+        return f
+
+    def side_files(self, did):
+        """The document's chats (both files of each) and its folder's build cache entries:
+        (status, {"files": [{"path", "size", "modified", "etag"}]})."""
+        path = self.resolve(did)
+        if not path:
+            return 404, {"error": "no such document"}
+        out = []
+        chats = {c["id"] for c in self.chat_list(path) if c.get("id")}
+        for d in SIDE_DIRS:
+            try:
+                names = sorted(os.listdir(os.path.join(os.path.dirname(path), d)))
+            except OSError:
+                continue
+            for n in names:
+                if d == ".rcad-chats" and n.split(".", 1)[0] not in chats:
+                    continue  # another document's chat (documents can share a folder)
+                f = self.side_file(path, f"{d}/{n}")
+                if not f or not os.path.isfile(f):
+                    continue
+                st = os.stat(f)
+                out.append({"path": f"{d}/{n}", "size": st.st_size, "modified": int(st.st_mtime), "etag": self.etag(f)})
+        return 200, {"files": out}
+
+    def put_file(self, did, rel, src, if_match, client=""):
+        """Put the uploaded file `src` (a temporary file next to its target, removed either way) in
+        place of the document (`rel` None) or one of its side files, but only over the copy the
+        client last saw: `if_match` is that copy's etag, "*" for any existing copy, or "" for a
+        file that mustn't exist yet. (status, JSON). A git project then commits and syncs."""
+        path = self.resolve(did)
+        try:
+            if not path:
+                return 404, {"error": "no such document"}
+            target = path if rel is None else self.side_file(path, rel)
+            if not target:
+                return 400, {"error": "that file can't be written"}
+            if rel is None or rel.startswith(".rcad-chats/"):
+                err = check_doc(src) if rel is None else check_chat(src, os.path.basename(path))
+                if err:
+                    return 400, {"error": err}
+            elif rel.startswith(".rcad-cache/"):
+                return 400, {"error": "the build cache is rebuilt here, not uploaded"}
+            with self.lock:
+                running = self.busy.get(path)
+                if rel is None and running and running in self.jobs and not self.jobs[running].done:
+                    return 409, {"error": "Claude is working on this document on netdash: save again when it's done", "job": running}
+                now = self.etag(target)
+                if (if_match == "" and now is not None) or (if_match not in ("", "*") and now != if_match) or (if_match == "*" and now is None):
+                    st = os.stat(target) if now else None
+                    return 412, {"error": "the copy here changed since you opened it" if now else "the file is gone here",
+                                 "etag": now, "modified": int(st.st_mtime) if st else None}
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                keep_mode(src, target)
+                os.replace(src, target)
+                src = None
+                st = os.stat(target)
+                tag = self.etag(target)
+        finally:
+            if src:
+                try:
+                    os.unlink(src)
+                except OSError:
+                    pass
+        res = {"ok": True, "etag": tag, "modified": int(st.st_mtime), "size": st.st_size, "git": False}
+        if rel is None and self._git_root(os.path.dirname(path), self.roots[int(did.split("-", 1)[0])]):
+            # as after a phone chat or note: commit (when the project commits on save) and sync
+            who = re.sub(r"[^A-Za-z0-9 ._-]+", "", client)[:40].strip() or "another computer"
+            threading.Thread(target=self.github, args=(["sync", "--doc", path, "--message", f"Saved from rCAD on {who}"], 180), daemon=True).start()
+            res["git"] = True
+        return 200, res
+
+    def copy_name(self, did, name):
+        """The path for a copy of a document named `name` in its folder, or (None, error)."""
+        path = self.resolve(did)
+        if not path:
+            return None, "no such document"
+        clean = re.sub(r"[^A-Za-z0-9 ()._-]+", "", (name or "").strip()).strip(" .")[:80]
+        if clean.lower().endswith(".json"):
+            clean = clean[:-5]
+        if not clean:
+            return None, "give the copy a name"
+        return os.path.join(os.path.dirname(path), clean + ".json"), None
+
+    def save_copy(self, did, name, src):
+        """A new document `name` beside the document `did`, from the uploaded `src`: (status, JSON)."""
+        target, err = self.copy_name(did, name)
+        if not target:
+            os.unlink(src)
+            return (404 if err == "no such document" else 400), {"error": err}
+        err = check_doc(src)
+        with self.lock:
+            if err or os.path.exists(target):
+                os.unlink(src)
+                return (400, {"error": err}) if err else (409, {"error": f"{os.path.basename(target)} already exists here"})
+            keep_mode(src, self.resolve(did))
+            os.replace(src, target)
+        i = int(did.split("-", 1)[0])
+        root = os.path.realpath(self.roots[i])
+        return 200, {"ok": True, "id": doc_id(i, os.path.relpath(target, root)), "etag": self.etag(target), "name": os.path.basename(target)}
+
+    def upload_dir(self, did, rel):
+        """The folder an upload for `did` (and `rel`, None for the document) is spooled in: the
+        target's own, so the final rename can't cross file systems."""
+        path = self.resolve(did)
+        if not path:
+            return None
+        if rel is None:
+            return os.path.dirname(path)
+        f = self.side_file(path, rel)
+        if not f:
+            return None
+        d = os.path.dirname(f)
+        os.makedirs(d, exist_ok=True)
+        if d.endswith(".rcad-chats") and not os.path.exists(os.path.join(d, ".gitignore")):
+            with open(os.path.join(d, ".gitignore"), "w") as g:
+                g.write(CHATS_IGNORE)
+        return d
+
+    # ---------------------------------------------------------------- feature tree edits
+
+    def _change(self, did, steps, tool, message, stop_on_error=False):
+        """Open the document, run `steps` on it, save it (then commit and sync it when its project
+        does): (HTTP status, `tool`'s result, the step that failed or None)."""
+        path = self.resolve(did)
+        if not path:
+            return 404, {"error": "no such document"}, None
+        with self.lock:
+            running = self.busy.get(path)
+            if running and running in self.jobs and not self.jobs[running].done:
+                return 409, {"error": "Claude is working on this document: change it when it's done"}, None
+            lk = self.export_locks.setdefault("note:" + path, threading.Lock())
+        rcad = self.rcad
+        if not rcad:
+            return 503, {"error": "rcad is not installed on this computer"}, None
+        with lk:
+            results = []
+            err = self._run_script(rcad, [{"tool": "open_document", "args": {"path": path}}, *steps,
+                                          {"tool": "save_document", "args": {"path": path}}],
+                                   os.path.dirname(path), 600, results, stop_on_error=stop_on_error)
+            step = next((r for r in results if r.get("tool") == tool), {})
+            res = step.get("result")
+            saved = any(r.get("tool") == "save_document" and not r.get("error") for r in results)
+            if isinstance(res, dict) and res.get("ok") is False and not saved:
+                return 422, res, step  # it would make features fail: not saved
+            if not isinstance(res, dict):
+                return (400 if step.get("error") else 500), {"error": step.get("error") or err or "rcad didn't change it"}, step
+            if not saved:
+                return 500, {"error": f"changed but not saved: {err}"}, step
+        if self._git_root(os.path.dirname(path), self.roots[int(did.split("-", 1)[0])]):
+            threading.Thread(target=self.github, args=(["sync", "--doc", path, "--message", message], 180), daemon=True).start()
+        return 200, res, step
+
+    def _tree_after(self, did, studio, res):
+        """The Part Studio's feature tree as saved, with the build's errors and parts."""
+        path = self.resolve(did)
+        out = {"errors": res.get("errors") or [], "parts": len(res.get("parts") or [])}
+        try:
+            with open(path) as f:
+                ws = json.load(f)
+            docs = [s.get("doc") for s in ws.get("studios")] if isinstance(ws.get("studios"), list) else [ws]
+            out["tree"] = feature_tree(docs[studio] if studio < len(docs) else None)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return out
+
+    def edit_feature(self, did, body):
+        """Change a feature's values or suppress it, from the phone's feature tree. Unless `keep`, a
+        change that makes a feature fail is undone and comes back as 422 with `new_errors`."""
+        studio = body.get("studio") if isinstance(body.get("studio"), int) and body.get("studio") >= 0 else 0
+        fid = body.get("id")
+        if not isinstance(fid, int) or isinstance(fid, bool):
+            return 400, {"error": "give the feature's id"}
+        args = {"id": fid}
+        params = body.get("params")
+        if params is not None:
+            if not isinstance(params, dict) or not params:
+                return 400, {"error": "params: the values to change"}
+            for k, v in params.items():
+                if not isinstance(k, str) or not (isinstance(v, (str, bool)) or (isinstance(v, (int, float)))):
+                    return 400, {"error": f"{k}: a value, a choice or true/false"}
+                if isinstance(v, str) and not v.strip():
+                    return 400, {"error": f"{LABELS.get(k) or k}: give a value"}
+            args["params"] = {k: (v.strip() if isinstance(v, str) else v) for k, v in params.items()}
+        if isinstance(body.get("suppressed"), bool):
+            args["suppressed"] = body["suppressed"]
+        if len(args) == 1:
+            return 400, {"error": "nothing to change"}
+        keep = bool(body.get("keep"))
+        if not keep:
+            args["rollback"] = True
+        steps = [{"tool": "switch_part_studio", "args": {"index": studio}}, {"tool": "edit_feature", "args": args}]
+        code, res, step = self._change(did, steps, "edit_feature", "Edited a feature from the rCAD phone app", stop_on_error=not keep)
+        if code == 422:
+            errs = res.get("new_errors") or []
+            msg = "; ".join(f"{e.get('name') or 'a feature'}: {e.get('error')}" for e in errs) or "a feature would fail"
+            return 422, {"error": msg, "new_errors": errs}
+        if code != 200:
+            return code, res
+        return 200, self._tree_after(did, studio, res)
+
+    def set_rollback(self, did, body):
+        """Move a Part Studio's rollback bar: `at` features are built (null: all)."""
+        studio = body.get("studio") if isinstance(body.get("studio"), int) and body.get("studio") >= 0 else 0
+        at = body.get("at")
+        if at is not None and (not isinstance(at, int) or isinstance(at, bool) or at < 0):
+            return 400, {"error": "at: how many features to build, or null for all"}
+        steps = [{"tool": "switch_part_studio", "args": {"index": studio}}, {"tool": "set_rollback", "args": {"at": at}}]
+        code, res, _ = self._change(did, steps, "set_rollback", "Moved the rollback bar from the rCAD phone app")
+        if code != 200:
+            return code, res
+        return 200, self._tree_after(did, studio, res)
 
     # ---------------------------------------------------------------- GitHub
 
@@ -1694,6 +2103,12 @@ def handle(h, method, p, projects, body=None):
         if method == "POST" and p[3:] == ["note"]:
             h.send_json(*projects.note(did, body))
             return True
+        if method == "POST" and p[3:] == ["feature"]:
+            h.send_json(*projects.edit_feature(did, body))
+            return True
+        if method == "POST" and p[3:] == ["rollback"]:
+            h.send_json(*projects.set_rollback(did, body))
+            return True
         if method == "POST" and p[3:] == ["sync"]:
             h.send_json(*projects.doc_git(did, ["sync", "--message", "Synced from the rCAD phone app"]))
             return True
@@ -1703,6 +2118,24 @@ def handle(h, method, p, projects, body=None):
                 h.send_json(400, {"error": "keep mine or theirs"})
             else:
                 h.send_json(*projects.doc_git(did, ["resolve", "--keep", keep]))
+            return True
+        if method == "GET" and p[3:] == ["content"]:
+            path = projects.resolve(did)
+            if not path:
+                h.send_json(404, {"error": "no such document"})
+            else:
+                send_tagged(h, path, projects.etag(path))
+            return True
+        if method == "GET" and p[3:] == ["files"]:
+            h.send_json(*projects.side_files(did))
+            return True
+        if method == "GET" and len(p) == 6 and p[3] == "files":
+            path = projects.resolve(did)
+            f = projects.side_file(path, p[4] + "/" + p[5]) if path else None
+            if not f or not os.path.isfile(f):
+                h.send_json(404, {"error": "no such file"})
+            else:
+                send_tagged(h, f, projects.etag(f))
             return True
         if method == "GET" and len(p) == 3:
             d = projects.doc_detail(did)
@@ -1757,3 +2190,112 @@ def handle(h, method, p, projects, body=None):
             h.send_json(200, {"ok": True})
             return True
     return False
+
+
+def _tag(v):
+    """An etag header's value without quotes (or weak mark); "*" stays."""
+    v = (v or "").strip()
+    if v.startswith("W/"):
+        v = v[2:]
+    return v.strip('"')
+
+
+def send_tagged(h, path, tag):
+    """Send a file with its etag, or 304 when the client's If-None-Match is that etag already
+    (desktop rCAD polls a document it has open this way to notice changes made here)."""
+    st = os.stat(path)
+    if tag and _tag(h.headers.get("If-None-Match")) == tag:
+        h.send_response(304)
+        h.send_header("ETag", f'"{tag}"')
+        h.send_header("X-Rcad-Modified", str(int(st.st_mtime)))
+        h.send_header("Content-Length", "0")
+        h.end_headers()
+        return
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return h.send_json(404, {"error": "no such file"})
+    with f:
+        size = os.fstat(f.fileno()).st_size
+        h.send_response(200)
+        h.send_header("Content-Type", "application/json" if path.endswith(".json") else "application/octet-stream")
+        h.send_header("Content-Length", str(size))
+        if tag:
+            h.send_header("ETag", f'"{tag}"')
+        h.send_header("X-Rcad-Modified", str(int(st.st_mtime)))
+        h.end_headers()
+        shutil.copyfileobj(f, h.wfile, 1 << 20)
+
+
+def handle_put(h, p, projects):
+    """PUT routes (already authorised), uploads streamed to a temporary file beside their target:
+
+        PUT /api/doc/<id>/content               the document, with If-Match: "<etag>" of the copy
+                                                the client opened (412 and the current etag when it
+                                                changed here since), or If-Match: * to overwrite
+        PUT /api/doc/<id>/content?copy=<name>   the upload as a new document <name>.json beside it
+        PUT /api/doc/<id>/files/.rcad-chats/<f> a chat file, If-Match as above or If-None-Match: *
+                                                for a new one
+
+    True if handled (the body is read or drained either way)."""
+    if not (len(p) >= 4 and p[:2] == ["api", "doc"]):
+        return False
+    did = p[2]
+    if p[3:] == ["content"]:
+        rel = None
+    elif len(p) == 6 and p[3] == "files":
+        rel = p[4] + "/" + p[5]
+    else:
+        return False
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query)
+    copy = (q.get("copy") or [None])[0]
+    n = h.length()
+    if n <= 0 or n > MAX_UPLOAD:
+        h.drain()
+        h.send_json(413 if n > 0 else 411, {"error": "bad size"})
+        return True
+    if h.headers.get("If-None-Match", "").strip() == "*":
+        want = ""
+    elif h.headers.get("If-Match") is not None:
+        want = _tag(h.headers.get("If-Match"))
+    else:
+        want = None
+    if want is None and copy is None:
+        h.drain()
+        h.send_json(428, {"error": "say which copy this replaces (If-Match) or that it is new (If-None-Match: *)"})
+        return True
+    d = projects.upload_dir(did, rel)
+    if not d:
+        h.drain()
+        h.send_json(404, {"error": "no such document" if not projects.resolve(did) else "that file can't be written"})
+        return True
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".rcad-upload-", suffix=".part")
+    got = 0
+    try:
+        with os.fdopen(fd, "wb") as f:
+            while got < n:
+                chunk = h.rfile.read(min(n - got, 1 << 20))
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        os.unlink(tmp)
+        h.send_json(507, {"error": str(e)})
+        return True
+    if got != n:
+        os.unlink(tmp)
+        h.send_json(400, {"error": f"short body {got}/{n}"})
+        return True
+    client = h.headers.get("X-Rcad-Client", "")
+    if copy is not None:
+        if rel is not None:
+            os.unlink(tmp)
+            h.send_json(400, {"error": "only a document can be saved as a copy"})
+        else:
+            h.send_json(*projects.save_copy(did, copy, tmp))
+    else:
+        h.send_json(*projects.put_file(did, rel, tmp, want, client))
+    return True

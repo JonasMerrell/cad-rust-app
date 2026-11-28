@@ -428,6 +428,20 @@ pub(crate) fn centroid_local(app: &App, inst: &Instance) -> DVec3 {
     if w > 0.0 { sum / w } else { DVec3::ZERO }
 }
 
+/// Bounds of the instances shown, for placing the section handles.
+fn section_bounds(app: &App) -> Option<(DVec3, DVec3)> {
+    app.section?;
+    let a = asm(app)?;
+    let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+    for x in a.instances.iter().filter(|x| !x.hidden) {
+        if let Some((l, h)) = world_bbox(app, x) {
+            lo = lo.min(l);
+            hi = hi.max(h);
+        }
+    }
+    lo.x.is_finite().then_some((lo, hi))
+}
+
 /// World bounding box of an instance at its assembled pose.
 fn world_bbox(app: &App, x: &Instance) -> Option<(DVec3, DVec3)> {
     let mut lo = DVec3::splat(f64::INFINITY);
@@ -2034,6 +2048,20 @@ fn viewport_inner(app: &mut App, ui: &mut Ui) {
     }
     let local = |p: Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
 
+    // the section handles come before picking, selecting and dragging parts: while one is under
+    // the pointer or being dragged, the rest of the viewport sees a response that never hovers,
+    // clicks or drags
+    let bounds = section_bounds(app);
+    let on_handles = app.asm.dialog.is_none() && app.asm.drag.is_none() && crate::section_gizmo::input(app, ui, &resp, rect, bounds);
+    let resp = if on_handles {
+        if app.asm.hover.take().is_some() {
+            app.asm.scene_dirty = true;
+        }
+        ui.interact(egui::Rect::from_min_size(rect.min, egui::Vec2::ZERO), ui.id().with("asm-section-handles"), Sense::hover())
+    } else {
+        resp
+    };
+
     follow_parts(app);
     if asm(app).map(|a| a.instances.is_empty()).unwrap_or(true) && !app.asm.insert_open {
         app.asm.insert_open = true;
@@ -2239,6 +2267,9 @@ fn viewport_inner(app: &mut App, ui: &mut Ui) {
     };
     ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, cb));
     let painter = ui.painter_at(rect);
+    if app.asm.dialog.is_none() && !crate::notes::capturing(app) {
+        crate::section_gizmo::paint(app, ui, &painter, rect, bounds);
+    }
     crate::viewport::view_cube(app, ui, rect);
     if let Some(n) = isolated(app).map(|k| k.len()) {
         if crate::viewport::isolation_banner(ui, rect, &format!("Isolated: {n} instance{}", if n == 1 { "" } else { "s" })) {

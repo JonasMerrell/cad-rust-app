@@ -495,6 +495,14 @@ inline bool ex_mesh(const TopoDS_Shape &s, double linear, double angular) {
   }
 }
 
+// Drop the shape's triangulations (BRepTools::Clean).
+inline void ex_clean_mesh(const TopoDS_Shape &s) {
+  try {
+    BRepTools::Clean(s);
+  } catch (...) {
+  }
+}
+
 // Remesh from scratch with more careful settings, for when the normal mesh has gaps.
 inline bool ex_mesh_careful(const TopoDS_Shape &s, double linear, double angular, int level) {
   try {

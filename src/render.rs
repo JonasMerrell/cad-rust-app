@@ -835,3 +835,15 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         }
     }
 }
+
+#[cfg(test)]
+mod shader_tests {
+    use eframe::egui_wgpu::wgpu::naga;
+
+    /// The shader is only compiled when the app starts: check it here so a typo fails the tests.
+    #[test]
+    fn shader_is_valid_wgsl() {
+        let m = naga::front::wgsl::parse_str(super::SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).expect("shader validates");
+    }
+}
