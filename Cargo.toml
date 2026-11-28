@@ -40,6 +40,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 
+# pictures and files pasted into the Claude chat
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# wayland-data-control: read the Wayland clipboard directly (X11 apps only see part of it)
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography"] }
 

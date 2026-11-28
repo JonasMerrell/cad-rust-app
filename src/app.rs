@@ -3825,8 +3825,19 @@ impl eframe::App for App {
         crate::orca::frame(self, &ctx);
         crate::notes::handle_capture(self, &ctx);
         crate::home::thumbnail(self, &ctx);
-        // files dropped on the window: open documents, import models
-        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        // files dropped on the window: open documents, import models.
+        // NOTE: winit 0.30 delivers file drops only on X11 (and Windows/macOS); on a native
+        // Wayland window (the default on most Linux desktops) `dropped_files` stays empty. To get
+        // drops there, run the window on X11/XWayland, e.g. via `NativeOptions::event_loop_builder`
+        // with `winit::platform::x11::EventLoopBuilderExtX11::with_x11()`, keeping WAYLAND_DISPLAY
+        // set so arboard still reads the Wayland clipboard (pictures don't reach X11 apps on KDE);
+        // egui's own text paste would then go through X11 and needs checking. See PR "Claude chat:
+        // attach files and pictures" for what was tried.
+        let mut dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        // dropped on the Claude chat (or while typing there): they go with the next request
+        if !dropped.is_empty() && crate::claude_ui::takes_drop(self, &ctx) {
+            crate::claude_ui::attach_paths(self, &ctx, &std::mem::take(&mut dropped));
+        }
         for p in dropped {
             if p.extension().map(|e| e.eq_ignore_ascii_case("json")).unwrap_or(false) {
                 self.guard(crate::session::Pending::OpenPath(p));
