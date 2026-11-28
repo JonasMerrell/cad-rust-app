@@ -11,7 +11,9 @@ use eframe::egui_wgpu::{self, wgpu};
 use glam::{Mat4, Vec3};
 
 pub const MSAA: u32 = 4;
-pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Depth with a stencil (`main.rs` asks eframe for 24 + 8 bits): the stencil counts the part
+/// surfaces behind a section plane, to fill the cut where it passes through solid material.
+pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
@@ -271,6 +273,11 @@ pub struct Renderer {
     meshes: std::collections::HashMap<u64, GpuMesh>,
     /// Mesh key of each object of the scene, in order.
     obj_keys: Vec<u64>,
+    /// Section caps: count the surfaces behind the cut in the stencil (scene meshes, placed
+    /// objects), then fill the cut plane where the count is odd/non-zero.
+    stencil_mesh: wgpu::RenderPipeline,
+    stencil_obj: wgpu::RenderPipeline,
+    cap: wgpu::RenderPipeline,
 }
 
 const SHADER: &str = r#"
@@ -336,6 +343,41 @@ struct MOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @loc
 }
 
 fn i3(f: f32) -> i32 { return i32(f + 0.5); }
+
+// Section caps. The solid parts are drawn again into the stencil only, without depth testing:
+// each surface behind the cut counts +1 seen from one side and -1 from the other, so a pixel
+// that looks into solid material through the cut ends with a non-zero count. A large square on
+// the cut plane then fills those pixels, at the plane's depth, hiding the parts' inside.
+@fragment fn fs_stencil(i: MOut) -> @location(0) vec4<f32> {
+    if (clip_dist(i.w) < 0.0) { discard; }
+    return vec4<f32>(0.0);
+}
+
+struct COut { @builtin(position) pos: vec4<f32> };
+
+@vertex fn vs_cap(@builtin(vertex_index) vi: u32) -> COut {
+    let n = normalize(u.clip.xyz);
+    let c = n * (u.clip.w / length(u.clip.xyz));
+    let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+    let e1 = normalize(cross(n, a));
+    let e2 = cross(n, e1);
+    var k = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let q = k[vi];
+    var o: COut;
+    o.pos = u.view_proj * vec4<f32>(c + (e1 * q.x + e2 * q.y) * 100000.0, 1.0);
+    return o;
+}
+
+@fragment fn fs_cap(i: COut) -> @location(0) vec4<f32> {
+    let v = u.eye_dir.xyz;
+    let n = normalize(u.clip.xyz);
+    let key = normalize(v + vec3<f32>(0.25, 0.15, 0.45));
+    let l = 0.55 + 0.30 * max(dot(n, key), 0.0) + 0.15 * abs(dot(n, v));
+    // light diagonal hatching, as cut material is usually drawn
+    let px = i.pos.xy / max(u.viewport.z, 1.0);
+    let hatch = select(1.0, 0.84, fract((px.x + px.y) / 9.0) < 0.22);
+    return vec4<f32>(vec3<f32>(0.60, 0.62, 0.66) * l * hatch, 1.0);
+}
 
 struct O { model: mat4x4<f32>, color: vec4<f32>, hover_color: vec4<f32>, edge_color: vec4<f32>, params: vec4<f32> };
 @group(2) @binding(0) var<uniform> obj: O;
@@ -554,6 +596,63 @@ impl Renderer {
             cache: None,
         });
 
+        // section caps (see fs_stencil): counting passes write only the stencil, the cap tests it
+        let no_color = [Some(wgpu::ColorTargetState { format: rs.target_format, blend: None, write_mask: wgpu::ColorWrites::empty() })];
+        let face = |pass_op| wgpu::StencilFaceState { compare: wgpu::CompareFunction::Always, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op };
+        let counting = Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState { front: face(wgpu::StencilOperation::IncrementWrap), back: face(wgpu::StencilOperation::DecrementWrap), read_mask: 0xff, write_mask: 0xff },
+            bias: Default::default(),
+        });
+        let stencil_mesh = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("section count (scene)"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_mesh"), buffers: &[Some(mesh_layout.clone())], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_stencil"), targets: &no_color, compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: counting.clone(),
+            multisample: ms,
+            multiview_mask: None,
+            cache: None,
+        });
+        let stencil_obj = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("section count (objects)"),
+            layout: Some(&obj_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_obj"),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ObjVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &obj_attrs })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_stencil"), targets: &no_color, compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: counting,
+            multisample: ms,
+            multiview_mask: None,
+            cache: None,
+        });
+        // the cap draws where the count isn't zero, and sets it back to zero as it goes
+        let fill = wgpu::StencilFaceState { compare: wgpu::CompareFunction::NotEqual, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Zero, pass_op: wgpu::StencilOperation::Zero };
+        let cap = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("section cap"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_cap"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_cap"), targets: &target, compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState { front: fill, back: fill, read_mask: 0xff, write_mask: 0xff },
+                bias: Default::default(),
+            }),
+            multisample: ms,
+            multiview_mask: None,
+            cache: None,
+        });
+
         let point_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x4];
         let points = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("points"),
@@ -641,6 +740,9 @@ impl Renderer {
             obj_buf: None,
             meshes: Default::default(),
             obj_keys: vec![],
+            stencil_mesh,
+            stencil_obj,
+            cap,
         };
         rs.renderer.write().callback_resources.insert(r);
     }
@@ -694,6 +796,20 @@ impl Renderer {
         }
         if let Some((buf, _, _)) = &self.obj_buf {
             queue.write_buffer(buf, 0, &bytes);
+        }
+    }
+
+    /// Count the objects' surfaces behind a section plane into the stencil (see `fs_stencil`).
+    fn paint_object_stencil(&self, rp: &mut wgpu::RenderPass<'static>) {
+        let Some((_, bind, _)) = &self.obj_buf else { return };
+        rp.set_pipeline(&self.stencil_obj);
+        for (i, k) in self.obj_keys.iter().enumerate() {
+            let Some(m) = self.meshes.get(k) else { continue };
+            let Some(ix) = &m.indices else { continue };
+            rp.set_bind_group(2, bind, &[(i as u64 * OBJ_STRIDE) as u32]);
+            rp.set_vertex_buffer(0, m.verts.slice(..));
+            rp.set_index_buffer(ix.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..m.n_indices, 0, 0..1);
         }
     }
 
@@ -799,6 +915,18 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             rp.draw(0..r.b_opaque.count, 0..1);
         }
         r.paint_objects(rp, false);
+        // section caps: count the surfaces behind the cut, then fill the cut through solid parts
+        if self.clip != [0.0; 4] {
+            if let Some(b) = &r.b_opaque.buf {
+                rp.set_pipeline(&r.stencil_mesh);
+                rp.set_vertex_buffer(0, b.slice(..));
+                rp.draw(0..r.b_opaque.count, 0..1);
+            }
+            r.paint_object_stencil(rp);
+            rp.set_stencil_reference(0);
+            rp.set_pipeline(&r.cap);
+            rp.draw(0..6, 0..1);
+        }
         if let Some(b) = &r.b_decals.buf {
             if !r.decal_keys.is_empty() {
                 rp.set_pipeline(&r.decal_pipeline);

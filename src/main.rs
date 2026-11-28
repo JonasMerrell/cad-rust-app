@@ -237,7 +237,9 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         multisampling: render::MSAA as u16,
-        depth_buffer: 32,
+        // depth plus stencil: the stencil finds where a section view cuts through solid parts
+        depth_buffer: 24,
+        stencil_buffer: 8,
         // the window opens at the size it had last time
         viewport: egui::ViewportBuilder::default().with_inner_size(session::load_prefs().window.unwrap_or([1600.0, 1000.0])).with_min_inner_size([320.0, 400.0]).with_title("rCAD").with_app_id("rcad").with_icon(app_icon()),
         ..Default::default()
