@@ -55,7 +55,8 @@ pub struct Toast {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Section {
-    /// 0 = XY (top), 1 = XZ (front), 2 = YZ (right), 3 = a selected plane or flat face
+    /// 0 = XY (top), 1 = XZ (front), 2 = YZ (right), 3 = a selected plane or flat face,
+    /// 4 = turned with the section handles (`section_gizmo`)
     pub plane: u8,
     pub flip: bool,
     /// Distance of the cut from the origin along `normal`, in mm.
@@ -87,7 +88,7 @@ impl Section {
     }
 
     pub fn label(&self) -> String {
-        let name = ["Top", "Front", "Right", "Selection"][self.plane.min(3) as usize];
+        let name = ["Top", "Front", "Right", "Selection", "Angled"][self.plane.min(4) as usize];
         format!("{name}{}", if self.flip { " (flipped)" } else { "" })
     }
 }

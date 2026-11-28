@@ -40,6 +40,7 @@ mod palette;
 mod parasolid;
 mod camera;
 mod claude;
+mod section_gizmo;
 mod claude_chats;
 mod claude_cli;
 mod github_cli;
