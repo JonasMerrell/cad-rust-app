@@ -37,9 +37,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     navigate(app, ui, &resp, free);
     let local = |p: Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
 
-    // hover + clicks
+    // hover + clicks; the section handles come first
     let pointer = resp.hover_pos();
-    if app.sketch.is_some() {
+    let on_handles = app.sketch.is_none() && app.pencil.is_none() && crate::section_gizmo::input(app, ui, &resp, rect, crate::section_gizmo::studio_bounds(app));
+    if on_handles {
+        if app.hover.is_some() {
+            app.hover = None;
+            app.scene_dirty = true;
+        }
+    } else if app.sketch.is_some() {
         crate::sketcher::viewport_input(app, ui, &resp, rect);
     } else if app.pencil.is_some() {
         app.notes.hover = None;
@@ -102,6 +108,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         crate::sketcher::overlay(app, ui, &painter, rect);
     } else {
         model_overlay(app, &painter, rect);
+        if !crate::notes::capturing(app) {
+            crate::section_gizmo::paint(app, ui, &painter, rect, crate::section_gizmo::studio_bounds(app));
+        }
         if app.measure.is_none() {
             crate::notes::paint(app, ui, &painter, rect);
         }
