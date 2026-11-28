@@ -92,7 +92,7 @@ pub fn read_mesh(format: &str, bytes: &[u8], scale: f64) -> Result<Mesh, String>
     Ok(Mesh::from_triangles(&tris, scale))
 }
 
-fn read_stl(b: &[u8]) -> Result<Vec<[[f64; 3]; 3]>, String> {
+pub(crate) fn read_stl(b: &[u8]) -> Result<Vec<[[f64; 3]; 3]>, String> {
     // binary STL: 80-byte header, count, 50 bytes per triangle (some binary files start with
     // "solid" too, and some exporters leave bytes after the last triangle)
     if b.len() >= 84 {

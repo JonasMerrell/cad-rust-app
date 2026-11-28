@@ -15,6 +15,8 @@ enum Entry {
     Notice { text: String, error: bool },
     /// A pencil drawing sent with the request after it.
     Sketch(egui::TextureHandle),
+    /// Pictures and files attached to the request after it.
+    Attached { images: Vec<egui::TextureHandle>, files: Vec<String> },
 }
 
 /// A pencil drawing waiting to go with the next request (`crate::notes`).
@@ -67,6 +69,15 @@ pub struct ClaudeUi {
     confirm_delete: Option<String>,
     /// The pencil drawing for the next request.
     pub sketch: Option<SketchAttachment>,
+    /// Files and pictures for the next request (`claude_attach`).
+    pub attachments: Vec<crate::claude_attach::Attachment>,
+    /// Where the panel is, so files dropped on it attach instead of importing.
+    pub rect: Option<egui::Rect>,
+    /// When Ctrl+V last pasted text into the request box: that paste isn't also an attachment.
+    text_paste_at: f64,
+    /// V went down as an ordinary key press (typing "v"). Ctrl+V's press never reaches the UI
+    /// (the window turns it into a paste), so a V coming up without one is Ctrl+V.
+    v_pressed: bool,
     focus_input: bool,
 }
 
@@ -101,6 +112,10 @@ impl Default for ClaudeUi {
             list_open: false,
             confirm_delete: None,
             sketch: None,
+            attachments: vec![],
+            rect: None,
+            text_paste_at: f64::NEG_INFINITY,
+            v_pressed: false,
             focus_input: false,
         }
     }
@@ -135,6 +150,35 @@ pub fn attach_sketch(app: &mut App, ctx: &egui::Context, png: Vec<u8>, text: Str
     }
 }
 
+/// Attach files to the next request (dropped, pasted or picked), and open the panel for them.
+pub fn attach_paths(app: &mut App, ctx: &egui::Context, paths: &[std::path::PathBuf]) {
+    for p in paths {
+        if app.claude.attachments.len() >= crate::claude_attach::MAX_FILES {
+            app.flash(format!("At most {} attachments per message", crate::claude_attach::MAX_FILES), crate::app::ToastKind::Info);
+            break;
+        }
+        if app.claude.attachments.iter().any(|a| a.path.as_deref() == Some(p.as_path())) {
+            continue;
+        }
+        match crate::claude_attach::from_path(ctx, p) {
+            Ok(a) => app.claude.attachments.push(a),
+            Err(e) => app.flash(format!("Can't attach {e}"), crate::app::ToastKind::Error),
+        }
+    }
+    app.claude.open = true;
+    app.claude.focus_input = true;
+}
+
+/// Whether a file dropped on the window goes to the chat: over the panel, or while typing in it.
+pub fn takes_drop(app: &App, ctx: &egui::Context) -> bool {
+    let c = &app.claude;
+    if !c.open || app.phone || c.busy {
+        return false;
+    }
+    let over = ctx.input(|i| i.pointer.latest_pos()).zip(c.rect).is_some_and(|(p, r)| r.contains(p));
+    over || ctx.memory(|m| m.has_focus(egui::Id::new(INPUT_ID)))
+}
+
 pub fn toggle(app: &mut App) {
     app.claude.open = !app.claude.open;
 }
@@ -164,6 +208,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     });
     // drag the panel's left edge to resize it
     let rect = r.response.rect;
+    app.claude.rect = Some(rect);
     let edge = egui::Rect::from_min_max(egui::pos2(rect.left() - 3.0, rect.top()), egui::pos2(rect.left() + 3.0, rect.bottom()));
     let h = ui.interact(edge, egui::Id::new("claude-resize"), egui::Sense::drag());
     if h.hovered() || h.dragged() {
@@ -446,6 +491,8 @@ fn settings(app: &mut App, ui: &mut Ui) {
 
 /// The tallest the request box grows before it scrolls itself.
 const INPUT_MAX_H: f32 = 150.0;
+/// The request box's id, to tell when it has the keyboard.
+const INPUT_ID: &str = "claude-input-text";
 
 fn chat(app: &mut App, ui: &mut Ui) {
     // The request box and its buttons sit in a panel along the bottom so they stay put however
@@ -453,8 +500,71 @@ fn chat(app: &mut App, ui: &mut Ui) {
     let input = egui::Panel::bottom("claude-input").frame(Frame::NONE).resizable(false).show_separator_line(false).show(ui, |ui| {
         ui.separator();
         let (mut go, mut revert) = (false, false);
+        let mut attach: Vec<std::path::PathBuf> = vec![];
+        // pasting into the request box: files copied in a file manager, or a picture, attach
+        let mut pasted_files = vec![];
+        let mut pasted_image = None;
+        if ui.memory(|m| m.has_focus(egui::Id::new(INPUT_ID))) {
+            let now = ui.input(|i| i.time);
+            let (mut text_pasted, mut html_image) = (false, false);
+            ui.input_mut(|i| {
+                i.events.retain(|e| match e {
+                    egui::Event::Paste(t) => match crate::claude_attach::paths_in(t) {
+                        Some(ps) => {
+                            pasted_files.extend(ps);
+                            false
+                        }
+                        // a picture copied in a browser can paste as HTML pointing at it: take the picture
+                        None if crate::claude_attach::is_html_image(t) => {
+                            html_image = true;
+                            false
+                        }
+                        None => {
+                            text_pasted = true;
+                            true
+                        }
+                    },
+                    _ => true,
+                })
+            });
+            // a picture (or files) alone on the clipboard gives no paste event, only V coming up
+            let mut ctrl_v = false;
+            for e in ui.input(|i| i.events.clone()) {
+                if let egui::Event::Key { key: Key::V, pressed, .. } = e {
+                    if pressed {
+                        app.claude.v_pressed = true;
+                    } else {
+                        ctrl_v |= !std::mem::take(&mut app.claude.v_pressed);
+                    }
+                }
+            }
+            let recent = now - app.claude.text_paste_at < 1.0;
+            if text_pasted || !pasted_files.is_empty() {
+                app.claude.text_paste_at = now;
+            }
+            if html_image || (ctrl_v && !recent && !text_pasted && pasted_files.is_empty()) {
+                app.claude.text_paste_at = now;
+                let clip = crate::claude_attach::from_clipboard(ui.ctx());
+                match clip {
+                    Some(crate::claude_attach::Clip::Files(f)) => pasted_files.extend(f),
+                    Some(crate::claude_attach::Clip::Image(a)) => pasted_image = Some(a),
+                    Some(crate::claude_attach::Clip::Text(_)) => {}
+                    None if html_image => app.flash("Couldn't read the copied picture: save it and drop or attach the file", crate::app::ToastKind::Error),
+                    None => {}
+                }
+            }
+        }
+        if !pasted_files.is_empty() {
+            attach_paths(app, &ui.ctx().clone(), &pasted_files);
+        }
         let c = &mut app.claude;
+        if let Some(a) = pasted_image {
+            if c.attachments.len() < crate::claude_attach::MAX_FILES {
+                c.attachments.push(a);
+            }
+        }
         theme::field_style(ui);
+        crate::claude_attach::chips(ui, &mut c.attachments);
         // the pencil drawing that goes with the request
         let mut drop_sketch = false;
         if let Some(sk) = &c.sketch {
@@ -479,6 +589,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut c.input)
+                        .id(egui::Id::new(INPUT_ID))
                         .hint_text(format!("Ask {} to design or change something… (Enter sends, Shift+Enter for a new line)", c.settings.assistant()))
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
@@ -487,6 +598,37 @@ fn chat(app: &mut App, ui: &mut Ui) {
             .inner;
         if std::mem::take(&mut c.focus_input) {
             r.request_focus();
+        }
+        // right-click: paste (text, a picture or copied files) and attach
+        let mut menu_paste = false;
+        r.context_menu(|ui| {
+            if ui.button("Paste").clicked() {
+                menu_paste = true;
+                ui.close();
+            }
+            if ui.button("Attach files…").clicked() {
+                attach = rfd::FileDialog::new().pick_files().unwrap_or_default();
+                ui.close();
+            }
+        });
+        if menu_paste {
+            match crate::claude_attach::clipboard_any(ui.ctx()) {
+                Some(crate::claude_attach::Clip::Files(f)) => attach.extend(f),
+                Some(crate::claude_attach::Clip::Image(a)) => {
+                    if c.attachments.len() < crate::claude_attach::MAX_FILES {
+                        c.attachments.push(a);
+                    }
+                }
+                Some(crate::claude_attach::Clip::Text(t)) => {
+                    // files copied as paths attach; other text goes in at the cursor
+                    match crate::claude_attach::paths_in(&t) {
+                        Some(f) => attach.extend(f),
+                        None => insert_at_cursor(ui.ctx(), &mut c.input, &t),
+                    }
+                }
+                None => {}
+            }
+            c.focus_input = true;
         }
         let enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
         if enter {
@@ -525,14 +667,24 @@ fn chat(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 } else {
-                    let ready = !c.input.trim().is_empty() || has_sketch;
+                    let ready = !c.input.trim().is_empty() || has_sketch || !c.attachments.is_empty();
                     go = (ui.add_enabled(ready, egui::Button::new("Send")).clicked() || enter) && ready;
+                    if ui
+                        .add(egui::Button::image(crate::icons::image("importFile", 15.0).tint(theme::text())))
+                        .on_hover_text("Attach files or pictures (or drop them on the chat, or paste)")
+                        .clicked()
+                    {
+                        attach = rfd::FileDialog::new().pick_files().unwrap_or_default();
+                    }
                 }
             });
         });
-        (go, revert)
+        (go, revert, attach)
     });
-    let (go, revert) = input.inner;
+    let (go, revert, attach) = input.inner;
+    if !attach.is_empty() {
+        attach_paths(app, &ui.ctx().clone(), &attach);
+    }
     let jump = std::mem::take(&mut app.claude.scroll_to_end);
     ScrollArea::vertical().id_salt("claude-chat").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -643,6 +795,24 @@ fn entry(ui: &mut Ui, e: &Entry) {
                 ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * size.y / size.x.max(1.0))).corner_radius(6));
             }
         }
+        Entry::Attached { images, files } => {
+            ui.add_space(6.0);
+            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                for tex in images {
+                    let w = ui.available_width().min(240.0);
+                    let size = tex.size_vec2();
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(w, w * size.y / size.x.max(1.0))).corner_radius(6));
+                }
+                for f in files {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(f).size(11.5).color(theme::muted()));
+                            ui.add(crate::icons::image("file", 13.0).tint(theme::muted()));
+                        });
+                    });
+                }
+            });
+        }
         Entry::Sketch(tex) => {
             ui.add_space(6.0);
             let w = ui.available_width().min(320.0);
@@ -678,6 +848,13 @@ fn send(app: &mut App, ctx: &egui::Context) {
         context.push_str("\n");
         context.push_str(&sk.text);
     }
+    let attached = std::mem::take(&mut app.claude.attachments);
+    if !attached.is_empty() {
+        if text.is_empty() {
+            text = "Have a look at what I attached.".into();
+        }
+        context.push_str(&crate::claude_attach::context(&attached));
+    }
     let c = &mut app.claude;
     let worker = c.worker.get_or_insert_with(|| Worker::start(ctx.clone()));
     c.before = Some((ws.clone(), studio));
@@ -686,16 +863,47 @@ fn send(app: &mut App, ctx: &egui::Context) {
     c.confirm_revert = false;
     c.checkpointed.clear();
     c.busy = true;
-    let images: Vec<Vec<u8>> = sketch
+    let mut images: Vec<Vec<u8>> = sketch
         .map(|sk| {
             c.entries.push(Entry::Sketch(sk.tex));
             sk.png
         })
         .into_iter()
         .collect();
+    if !attached.is_empty() {
+        let mut shown = vec![];
+        let mut files = vec![];
+        for a in attached {
+            match a.image {
+                Some((png, tex)) => {
+                    images.push(png);
+                    shown.push(tex);
+                }
+                None => files.push(a.name),
+            }
+        }
+        c.entries.push(Entry::Attached { images: shown, files });
+    }
     c.entries.push(Entry::User(text.clone()));
     c.scroll_to_end = true;
     let _ = worker.tx.send(ToWorker::Turn { text, context, ws, studio, settings: c.settings.clone(), images });
+}
+
+/// Put pasted text into the request box where its cursor is (at the end if it has none).
+fn insert_at_cursor(ctx: &egui::Context, input: &mut String, t: &str) {
+    let id = egui::Id::new(INPUT_ID);
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let n = input.chars().count();
+    let (a, b) = state.cursor.char_range().map(|r| {
+        let (x, y) = (r.primary.index.0.min(n), r.secondary.index.0.min(n));
+        (x.min(y), x.max(y))
+    }).unwrap_or((n, n));
+    let byte = |i: usize| input.char_indices().nth(i).map(|(k, _)| k).unwrap_or(input.len());
+    let (ba, bb) = (byte(a), byte(b));
+    input.replace_range(ba..bb, t);
+    let at = egui::text::CCursor::new(a + t.chars().count());
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(at)));
+    state.store(ctx, id);
 }
 
 /// What Claude is told about the editor with each request.
@@ -812,6 +1020,13 @@ fn line_of(e: &Entry) -> Line {
         Entry::Notice { text, error } => Line::Notice { text: text.clone(), error: *error },
         // the picture itself is in the conversation Claude continues from
         Entry::Sketch(_) => Line::Notice { text: "(a pencil drawing went with the next message)".into(), error: false },
+        Entry::Attached { images, files } => {
+            let mut names = files.clone();
+            if !images.is_empty() {
+                names.insert(0, format!("{} picture{}", images.len(), if images.len() == 1 { "" } else { "s" }));
+            }
+            Line::Notice { text: format!("(attached to the next message: {})", names.join(", ")), error: false }
+        }
     }
 }
 
