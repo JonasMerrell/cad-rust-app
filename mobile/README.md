@@ -64,6 +64,17 @@ to the same small service the rCAD Capture app uploads photos to.
   (`curl -fsSL https://antigravity.google/cli/install.sh | bash`), run `agy` once to sign in; its
   sign-in is kept in the keyring (gnome-keyring as a user service, see
   `~/.config/systemd/user/gnome-keyring-daemon.service.d/unlock.conf`).
+- **Print on the SimpleCore**: the printer button over the view (or the menu's *Slice for the
+  SimpleCore…*). netdash asks Jonas's filament hub for its printer, process and filament presets
+  and its spools (grams left, colour), and the printer's Moonraker which spool is on which Trad
+  Rack lane and which lane is in the toolhead (read only). Pick a process, a lane (its filament
+  preset comes with it) or a filament, and supports; *Slice on netdash* runs `orca-slice` there on
+  the Part Studio's parts. The result shows the time, grams, layers and height, whether that lane's
+  spool (or, with no lane, the fullest spool of that filament) has enough left, warnings (a lane
+  holding another filament, a draft shield the slicer's command line can't do), and *Show the
+  toolpaths*, the OrcaSlicer fork's G-code preview page. It only slices: nothing is uploaded to the
+  printer or started, brims stay off, and the G-code stays on netdash. The hub token stays on
+  netdash too (see Setup).
 - **Model**: Opus (plans and hands the work to Sonnet or Haiku, as the editor does), Sonnet or
   Haiku, or whatever the editor on netdash is set to.
 
@@ -82,7 +93,7 @@ scripts, the first frame); the same goes to logcat under `rcad-view`.
 3. Install or update the service (it is the rCAD Capture receiver, which now also serves this app):
 
    ```sh
-   cp capture/receiver/rcad_capture_receiver.py capture/receiver/rcad_projects.py ~/.local/share/rcad-capture/
+   cp capture/receiver/rcad_capture_receiver.py capture/receiver/rcad_projects.py capture/receiver/rcad_print.py ~/.local/share/rcad-capture/
    cp capture/receiver/rcad-capture-receiver.service ~/.config/systemd/user/
    cp mobile/android/app/build/outputs/apk/release/app-release.apk ~/.local/share/rcad-capture/rcad.apk
    systemctl --user daemon-reload && systemctl --user restart rcad-capture-receiver
@@ -91,6 +102,13 @@ scripts, the first frame); the same goes to logcat under `rcad-view`.
    Documents are looked for (four folders deep) in `RCAD_PROJECTS`, `~/Documents/rCAD Projects`
    and `~/rCAD Projects`; add others with `serve --projects DIR` (repeatable). `--model` sets the
    default Claude model for phone chats, and `--auth api-key` uses an API key instead of Claude Code.
+
+   Printing reads the filament hub's address and token from netdash's OrcaSlicer config
+   (`~/.config/OrcaSlicer/OrcaSlicer.conf`, `app.filament_hub_url` / `app.filament_hub_token`: its
+   OrcaSlicer is signed in to the hub), finds `orca-slice` on the PATH or in `~/bin`, and asks
+   Moonraker at `http://192.168.0.169:7125`. `~/.config/rcad-capture/printing.json`
+   (`hub_url`, `moonraker`, `orca_conf`, `orca_slice`) or `RCAD_FILAMENT_HUB`, `RCAD_MOONRAKER`,
+   `RCAD_ORCA_CONF`, `RCAD_ORCA_SLICE` change those.
 
 ## Setup on the phone
 
@@ -126,6 +144,10 @@ All on the receiver's port and token (see `capture/receiver/rcad_projects.py`):
     POST /api/github/login, /login/poll, /logout
     GET  /api/github/repos                 repositories (with "doc" when netdash has a copy)
     POST /api/github/clone {"url"}         → {"id"}
+    GET  /api/print[?fresh=1]              hub presets, spools, Trad Rack lanes (rcad_print.py)
+    POST /api/doc/<id>/slice {"studio", "printer", "process", "filament", "lane"?, "support"?}  → {"job"}
+                                           its events end with {"type": "slice", time, filament_g, layers, spool…}
+    GET  /api/slices/<slice>/preview?t=<token>   the toolpath preview page
 
 `rcad chat --doc part.json --prompt "…"` can be used on its own too; it prints one JSON object
 per line (see `src/claude_cli.rs`). So can `rcad github status|repos|clone|sync|…`, which prints

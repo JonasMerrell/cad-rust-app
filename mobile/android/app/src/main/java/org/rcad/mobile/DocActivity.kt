@@ -236,6 +236,7 @@ class DocActivity : Activity() {
             }
             addView(tool("pencil", "Draw on the model for Claude") { startPencil() })
             addView(tool("note", "Pin a note to the model") { startPlacingNote() })
+            addView(tool("printer", "Slice for the SimpleCore") { openPrint() })
         }
         stage = FrameLayout(this).apply {
             setBackgroundColor(Ui.SCENE)
@@ -444,6 +445,7 @@ class DocActivity : Activity() {
         m.menu.add(0, 2, 1, "Claude model…")
         m.menu.add(0, 3, 2, "Chats about this document…")
         m.menu.add(0, 5, 4, "How long the view took")
+        m.menu.add(0, 6, 5, "Slice for the SimpleCore…")
         val remote = detail?.optString("remote")?.takeIf { it.isNotEmpty() && it != "null" }
         if (remote != null) m.menu.add(0, 4, 3, "Sync with GitHub ($remote)")
         m.setOnMenuItemClickListener {
@@ -453,6 +455,7 @@ class DocActivity : Activity() {
                 3 -> { showPane(1, expand = true); pickChat() }
                 4 -> syncGitHub()
                 5 -> AlertDialog.Builder(this).setTitle("Loading the view").setMessage(timing.report()).setPositiveButton("OK", null).show()
+                6 -> openPrint()
             }
             true
         }
@@ -460,6 +463,13 @@ class DocActivity : Activity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    /** Slicing on netdash with the filament hub's presets and the Trad Rack's spools: this Part Studio, or the first one. */
+    private fun openPrint() {
+        val s = if (kind == "studio") index else 0
+        startActivity(android.content.Intent(this, PrintActivity::class.java).putExtra("doc", docId).putExtra("name", intent.getStringExtra("name") ?: "")
+            .putExtra("studio", s).putExtra("studioName", names("studios").getOrNull(s)))
+    }
 
     /** Commit what's saved on netdash and pull / push, as the editor's Sync button does. */
     private fun syncGitHub(keep: String? = null) {

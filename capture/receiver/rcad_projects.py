@@ -50,6 +50,9 @@ token as the Capture app). Standard library only.
     GET  /api/github/repos                  the account's repositories, rCAD projects first; each with
                                             "doc" (its document id) when a copy is already on netdash
     POST /api/github/clone                  {"url"}: clone into the first project folder: {"id"}
+    GET  /api/print, POST /api/doc/<id>/slice, GET /api/slices/<slice>/preview
+                                            the filament hub's presets and spools, the Trad Rack lanes and
+                                            slicing with orca-slice (rcad_print.py)
 
 The /content and /files routes are how desktop rCAD on another computer on the network opens
 and saves the documents kept here (src/remote.rs). A save into a git project is committed and
@@ -77,6 +80,11 @@ import tempfile
 import threading
 import time
 import urllib.parse
+
+try:  # printing from the phone: the filament hub, the Trad Rack lanes, orca-slice (installed next to this file)
+    import rcad_print
+except ImportError:
+    rcad_print = None
 
 DOC_MARK = b'"cad-rust-app/'
 SKIP_DIRS = {"target", "node_modules", "__pycache__", "rcad-scan"}
@@ -2071,6 +2079,8 @@ def handle(h, method, p, projects, body=None):
     """Route a request of the receiver's handler `h` (path parts `p`, already authorised; `body` the
     parsed JSON of a POST). True if handled."""
     body = body or {}
+    if rcad_print and rcad_print.handle(h, method, p, projects, body):
+        return True
     q = urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query)
     qi = lambda k: int(q[k][0]) if k in q and q[k][0].lstrip("-").isdigit() else None
     if p == ["api", "projects"]:
