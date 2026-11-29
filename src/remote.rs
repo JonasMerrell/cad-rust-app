@@ -179,6 +179,9 @@ pub struct RemoteDoc {
     pub name: String,
     #[serde(default)]
     pub project: String,
+    /// The folder its project is kept in over there ("" at the top, or a receiver without folders).
+    #[serde(default)]
+    pub folder: String,
     /// Its path on the remote computer.
     #[serde(default)]
     pub path: String,

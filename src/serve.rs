@@ -9,13 +9,22 @@
 //!
 //!     GET  /api/ping                          {"ok", "server": "rcad", "version", "host", "files", "projects"}
 //!     GET  /api/projects                      {"roots", "documents": [...], "projects": [...]}
-//!     POST /api/projects                      {"name", "git"?}: a new project with an empty document: {"id", "project"}
+//!     POST /api/projects                      {"name", "git"?, "folder"?}: a new project with an empty document: {"id", "project"}
 //!     POST /api/project/<pid>/documents       {"name"}: a new empty document in that project: {"id"}
+//!     POST /api/project/<pid>/move            {"folder"}: move the project into a folder ("" for the top): {"project_id", "documents"}
+//!     POST /api/folders                       {"name", "folder"?}: a new folder for projects: {"id", "path"}
 //!     GET  /api/doc/<id>/content              the document, with its sha256 as ETag (If-None-Match: 304)
 //!     PUT  /api/doc/<id>/content              If-Match "<etag>" (412 when it changed here since), If-Match: *,
 //!                                             or ?copy=<name> for a new document beside it
 //!     GET  /api/doc/<id>/files                its chats and its folder's build cache entries
 //!     GET  /api/doc/<id>/files/<dir>/<file>   one of those; PUT a chat (If-Match, or If-None-Match: * for a new one)
+//!
+//! Projects can be kept in folders (`CNC/Spindle mount/Spindle mount.json`). A folder that holds a
+//! document itself, or is a git repository, is a project, and everything below it belongs to it;
+//! any other folder is a folder of projects. Folders are paths below the first projects folder
+//! (`"CNC"`, `"CNC/Fixtures"`), made when a project is put in one that isn't there yet. A moved
+//! project's old document ids keep working (`.rcad-moves.json` in the projects folder), so copies
+//! open elsewhere still save to it.
 //!
 //! Every route needs `Authorization: Bearer <token>`. A save into a git project is committed and
 //! synced in the background (`rcad github sync`), as after a save in the editor.
@@ -32,8 +41,11 @@ use tiny_http::{Header, Method, Request, Response};
 
 /// Folders never searched for documents.
 const SKIP_DIRS: [&str; 4] = ["target", "node_modules", "__pycache__", "rcad-scan"];
-/// How deep below a project folder root documents are looked for.
-const MAX_DEPTH: usize = 4;
+/// How deep below a projects folder documents are looked for (folders of projects, then the
+/// project's own folders).
+const MAX_DEPTH: usize = 8;
+/// Where moved projects' old document paths are remembered, in each projects folder.
+const MOVES_FILE: &str = ".rcad-moves.json";
 /// Biggest upload: a document carries its imported STEP and mesh files inside it.
 const MAX_UPLOAD: usize = 512 << 20;
 /// Requests handled at once (long downloads don't hold up the rest).
@@ -49,6 +61,8 @@ pub struct Server {
     write_lock: Mutex<()>,
     /// path -> (mtime, size, sha256 hex)
     hashes: Mutex<HashMap<PathBuf, (SystemTime, u64, String)>>,
+    /// (root, old document path) -> its path since its project was moved
+    moves: Mutex<HashMap<(usize, String), String>>,
 }
 
 // ---------------------------------------------------------------- the command
@@ -249,6 +263,32 @@ pub fn is_doc(p: &Path) -> bool {
     start.is_some_and(|s| head[s] == b'{') && head.windows(14).any(|w| w == b"\"cad-rust-app/")
 }
 
+/// Whether a folder is a project: it holds a document itself, or is a git repository. Everything
+/// below a project belongs to it; any other folder in a projects folder is a folder of projects.
+fn is_project_dir(d: &Path) -> bool {
+    if d.join(".git").exists() {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(d) else { return false };
+    rd.filter_map(|e| e.ok()).any(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        !n.starts_with('.') && n.ends_with(".json") && e.file_type().is_ok_and(|t| t.is_file()) && is_doc(&e.path())
+    })
+}
+
+/// A folder path a client typed (names joined by '/', each cleaned as a file name); "" is the
+/// projects folder itself.
+fn clean_folder(typed: &str) -> Result<String, String> {
+    let mut out = vec![];
+    for part in typed.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()) {
+        if part.starts_with('.') {
+            return Err(format!("a folder name can't start with a dot ({part})"));
+        }
+        out.push(crate::project::clean_name(part));
+    }
+    Ok(out.join("/"))
+}
+
 /// Why the bytes aren't a document, or None.
 fn check_doc(bytes: &[u8]) -> Option<String> {
     let s = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
@@ -403,7 +443,12 @@ fn query(url: &str) -> HashMap<String, String> {
 
 impl Server {
     pub fn new(roots: Vec<PathBuf>, token: String, exe: Option<PathBuf>) -> Server {
-        Server { roots, token, host: host_name(), exe, write_lock: Mutex::new(()), hashes: Mutex::new(HashMap::new()) }
+        let mut moves = HashMap::new();
+        for (i, root) in roots.iter().enumerate() {
+            let saved: HashMap<String, String> = std::fs::read(root.join(MOVES_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            moves.extend(saved.into_iter().map(|(old, new)| ((i, old), new)));
+        }
+        Server { roots, token, host: host_name(), exe, write_lock: Mutex::new(()), hashes: Mutex::new(HashMap::new()), moves: Mutex::new(moves) }
     }
 
     fn handle(&self, mut rq: Request) {
@@ -450,9 +495,12 @@ impl Server {
     }
 
     fn post(&self, p: &[&str], body: &Value) -> Res {
+        let text = |k: &str| body.get(k).and_then(|n| n.as_str()).unwrap_or("");
         match p {
-            ["api", "projects"] => self.new_project(body.get("name").and_then(|n| n.as_str()).unwrap_or(""), body.get("git").and_then(|g| g.as_bool()).unwrap_or(true)),
-            ["api", "project", pid, "documents"] => self.new_document(pid, body.get("name").and_then(|n| n.as_str()).unwrap_or("")),
+            ["api", "projects"] => self.new_project(text("name"), body.get("git").and_then(|g| g.as_bool()).unwrap_or(true), text("folder")),
+            ["api", "project", pid, "documents"] => self.new_document(pid, text("name")),
+            ["api", "project", pid, "move"] => self.move_project(pid, text("folder")),
+            ["api", "folders"] => self.new_folder(text("name"), text("folder")),
             _ => err(404, "not found"),
         }
     }
@@ -549,19 +597,86 @@ impl Server {
     // ---------------------------------------------------------------- documents
 
     /// The document an id names, or None (ids never reach outside the project folders).
+    /// A document id of a project that was moved names it where it is now.
     pub fn resolve(&self, id: &str) -> Option<PathBuf> {
-        let (i, rel) = split_id(id)?;
+        let (i, mut rel) = split_id(id)?;
         let root = std::fs::canonicalize(self.roots.get(i)?).ok()?;
-        let p = std::fs::canonicalize(root.join(&rel)).ok()?;
-        (p.starts_with(&root) && p != root && p.extension().is_some_and(|e| e == "json") && p.is_file()).then_some(p)
+        let found = |rel: &str| {
+            let p = std::fs::canonicalize(root.join(rel)).ok()?;
+            (p.starts_with(&root) && p != root && p.extension().is_some_and(|e| e == "json") && p.is_file()).then_some(p)
+        };
+        for _ in 0..16 {
+            if let Some(p) = found(&rel) {
+                return Some(p);
+            }
+            rel = self.moves.lock().unwrap().get(&(i, rel))?.clone();
+        }
+        None
     }
 
-    /// The project folder a project id names (a folder directly in a projects folder).
+    /// The project folder a project id names (see `is_project_dir`), not inside another project.
     fn resolve_project(&self, pid: &str) -> Option<(usize, PathBuf)> {
         let (i, rel) = split_id(pid)?;
         let root = std::fs::canonicalize(self.roots.get(i)?).ok()?;
         let p = std::fs::canonicalize(root.join(&rel)).ok()?;
-        (p.parent() == Some(root.as_path()) && p.is_dir() && !rel.starts_with('.')).then_some((i, p))
+        let inside = p.strip_prefix(&root).ok()?;
+        if inside.as_os_str().is_empty() || inside.iter().any(|c| c.to_string_lossy().starts_with('.')) || !p.is_dir() || !is_project_dir(&p) {
+            return None;
+        }
+        (!p.ancestors().skip(1).take_while(|a| *a != root).any(is_project_dir)).then_some((i, p))
+    }
+
+    /// The folders of projects and the projects in the projects folders: (root, path below it).
+    fn tree(&self) -> (Vec<(usize, String)>, Vec<(usize, String)>) {
+        fn walk(root: &Path, dir: &Path, depth: usize, folders: &mut Vec<String>, projects: &mut Vec<String>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut dirs: Vec<_> = rd.filter_map(|e| e.ok()).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).collect();
+            dirs.sort_by_key(|e| e.file_name());
+            for e in dirs {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let Some(rel) = rel_of(root, &e.path()) else { continue };
+                if is_project_dir(&e.path()) {
+                    projects.push(rel);
+                } else {
+                    folders.push(rel);
+                    if depth + 1 < MAX_DEPTH {
+                        walk(root, &e.path(), depth + 1, folders, projects);
+                    }
+                }
+            }
+        }
+        let (mut folders, mut projects) = (vec![], vec![]);
+        for (i, root) in self.roots.iter().enumerate() {
+            let (mut f, mut p) = (vec![], vec![]);
+            walk(root, root, 0, &mut f, &mut p);
+            folders.extend(f.into_iter().map(|r| (i, r)));
+            projects.extend(p.into_iter().map(|r| (i, r)));
+        }
+        (folders, projects)
+    }
+
+    /// The folder (a path below the first projects folder, "" for that folder itself) to make a
+    /// project or folder in, made when it isn't there yet; never inside a project.
+    fn folder_dir(&self, typed: &str) -> Result<PathBuf, Res> {
+        let rel = clean_folder(typed).map_err(|e| err(400, e))?;
+        let Some(root) = self.roots.first() else { return Err(err(500, "no projects folder")) };
+        let root = std::fs::canonicalize(root).map_err(|e| err(500, format!("can't open {}: {e}", root.display())))?;
+        let mut dir = root.clone();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            dir.push(part);
+            if dir.is_file() || (dir.is_dir() && is_project_dir(&dir)) {
+                return Err(err(409, format!("{} is a project, not a folder of projects", rel_of(&root, &dir).unwrap_or_default())));
+            }
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| err(500, format!("can't make {}: {e}", dir.display())))?;
+        let dir = std::fs::canonicalize(&dir).map_err(|e| err(500, e.to_string()))?;
+        if !dir.starts_with(&root) {
+            return Err(err(400, "that folder is outside the projects folder"));
+        }
+        Ok(dir)
     }
 
     /// Every document: (root index, path below it, full path).
@@ -626,17 +741,20 @@ impl Server {
         None
     }
 
-    fn summary(&self, i: usize, rel: &str, path: &Path) -> Option<Value> {
+    /// A document's summary; `project` is the path of the project holding it ("" for a loose one).
+    fn summary(&self, i: usize, rel: &str, path: &Path, project: &str) -> Option<Value> {
         let m = std::fs::metadata(path).ok()?;
         let git = self.git_root(path);
-        let project = match rel.split_once('/') {
-            Some((p, _)) => p.to_string(),
-            None => rel.trim_end_matches(".json").to_string(),
+        let (folder, name) = match project.rsplit_once('/') {
+            Some((f, n)) => (f, n),
+            None if project.is_empty() => ("", rel.trim_end_matches(".json")),
+            None => ("", project),
         };
         Some(json!({
             "id": make_id(i, rel),
             "name": path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-            "project": project,
+            "project": name,
+            "folder": folder,
             "path": path,
             "modified": mtime_secs(&m),
             "size": m.len(),
@@ -647,46 +765,80 @@ impl Server {
         }))
     }
 
-    /// The documents (newest first, as the receiver lists them) and the project folders holding them.
+    /// The documents (newest first, as the receiver lists them), the projects holding them and the
+    /// folders the projects are kept in.
     pub fn list(&self) -> Value {
-        let mut docs: Vec<Value> = self.scan().iter().filter_map(|(i, rel, p)| self.summary(*i, rel, p)).collect();
+        let (folders, projects) = self.tree();
+        let project_of = |i: usize, rel: &str| -> String {
+            projects.iter().filter(|(r, p)| *r == i && rel.len() > p.len() && rel.starts_with(p.as_str()) && rel.as_bytes()[p.len()] == b'/').map(|(_, p)| p.clone()).max_by_key(|p| p.len()).unwrap_or_default()
+        };
+        let mut docs: Vec<Value> = self.scan().iter().filter_map(|(i, rel, p)| self.summary(*i, rel, p, &project_of(*i, rel))).collect();
         docs.sort_by_key(|d| std::cmp::Reverse(d["modified"].as_u64().unwrap_or(0)));
-        let mut projects: Vec<Value> = vec![];
-        for (i, root) in self.roots.iter().enumerate() {
-            let Ok(rd) = std::fs::read_dir(root) else { continue };
-            let mut dirs: Vec<_> = rd.filter_map(|e| e.ok()).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).collect();
-            dirs.sort_by_key(|e| e.file_name());
-            for e in dirs {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                let prefix = format!("{name}/");
-                let own: Vec<&Value> = docs.iter().filter(|d| split_id(d["id"].as_str().unwrap_or("")).is_some_and(|(r, rel)| r == i && rel.starts_with(&prefix))).collect();
-                let git = e.path().join(".git").exists();
-                let modified = own.iter().filter_map(|d| d["modified"].as_u64()).max().or_else(|| e.metadata().ok().map(|m| mtime_secs(&m))).unwrap_or(0);
-                projects.push(json!({
-                    "id": make_id(i, &name),
-                    "name": name,
-                    "path": e.path(),
-                    "git": git,
-                    "remote": if git { Server::repo_of(&e.path()) } else { None },
-                    "modified": modified,
-                    "documents": own.iter().map(|d| d["id"].clone()).collect::<Vec<_>>(),
-                }));
+        let parent_and_name = |rel: &str| -> (String, String) {
+            match rel.rsplit_once('/') {
+                Some((f, n)) => (f.to_string(), n.to_string()),
+                None => (String::new(), rel.to_string()),
             }
+        };
+        let mut listed: Vec<Value> = vec![];
+        for (i, rel) in &projects {
+            let dir = self.roots[*i].join(rel);
+            let prefix = format!("{rel}/");
+            let own: Vec<&Value> = docs.iter().filter(|d| split_id(d["id"].as_str().unwrap_or("")).is_some_and(|(r, d)| r == *i && d.starts_with(&prefix))).collect();
+            let git = dir.join(".git").exists();
+            let modified = own.iter().filter_map(|d| d["modified"].as_u64()).max().or_else(|| std::fs::metadata(&dir).ok().map(|m| mtime_secs(&m))).unwrap_or(0);
+            let (folder, name) = parent_and_name(rel);
+            listed.push(json!({
+                "id": make_id(*i, rel),
+                "name": name,
+                "folder": folder,
+                "path": dir,
+                "git": git,
+                "remote": if git { Server::repo_of(&dir) } else { None },
+                "modified": modified,
+                "documents": own.iter().map(|d| d["id"].clone()).collect::<Vec<_>>(),
+            }));
         }
-        projects.sort_by_key(|p| std::cmp::Reverse(p["modified"].as_u64().unwrap_or(0)));
-        json!({"roots": self.roots, "documents": docs, "projects": projects})
+        listed.sort_by_key(|p| std::cmp::Reverse(p["modified"].as_u64().unwrap_or(0)));
+        let folders: Vec<Value> = folders
+            .iter()
+            .map(|(i, rel)| {
+                let (parent, name) = parent_and_name(rel);
+                json!({"id": make_id(*i, rel), "root": i, "path": rel, "name": name, "folder": parent})
+            })
+            .collect();
+        json!({"roots": self.roots, "documents": docs, "projects": listed, "folders": folders})
     }
 
-    fn new_project(&self, name: &str, git: bool) -> Res {
+    fn new_folder(&self, name: &str, folder: &str) -> Res {
+        if name.trim().is_empty() {
+            return err(400, "give the folder a name");
+        }
+        let rel = match clean_folder(&format!("{folder}/{name}")) {
+            Ok(r) => r,
+            Err(e) => return err(400, e),
+        };
+        let _g = self.write_lock.lock().unwrap();
+        if self.roots.first().is_some_and(|r| r.join(&rel).exists()) {
+            return err(409, format!("{rel} is already there"));
+        }
+        match self.folder_dir(&rel) {
+            Ok(_) => ok(json!({"id": make_id(0, &rel), "path": rel})),
+            Err(e) => e,
+        }
+    }
+
+    fn new_project(&self, name: &str, git: bool, folder: &str) -> Res {
         if name.trim().is_empty() {
             return err(400, "give the project a name");
         }
-        let Some(root) = self.roots.first() else { return err(500, "no projects folder") };
         let _g = self.write_lock.lock().unwrap();
-        let doc = match crate::project::create(root, name) {
+        let parent = match self.folder_dir(folder) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let Some(root) = self.roots.first().and_then(|r| std::fs::canonicalize(r).ok()) else { return err(500, "no projects folder") };
+        let doc = match crate::project::create(&parent, name) {
             Ok(d) => d,
             Err(e) => return err(500, e),
         };
@@ -700,8 +852,56 @@ impl Server {
             }
         }
         let project = doc.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let rel = rel_of(root, &doc).unwrap_or_default();
-        ok(json!({"id": make_id(0, &rel), "project": project, "project_id": make_id(0, &project), "note": note}))
+        let rel = rel_of(&root, &doc).unwrap_or_default();
+        let project_rel = rel_of(&root, doc.parent().unwrap_or(&root)).unwrap_or_default();
+        let folder = project_rel.rsplit_once('/').map(|(f, _)| f.to_string()).unwrap_or_default();
+        ok(json!({"id": make_id(0, &rel), "project": project, "project_id": make_id(0, &project_rel), "folder": folder, "note": note}))
+    }
+
+    /// Move a project into a folder of its projects folder, remembering where its documents went.
+    fn move_project(&self, pid: &str, folder: &str) -> Res {
+        let Some((i, from)) = self.resolve_project(pid) else { return err(404, "no such project") };
+        if i != 0 {
+            return err(400, "only projects in the first projects folder can be moved");
+        }
+        let _g = self.write_lock.lock().unwrap();
+        let parent = match self.folder_dir(folder) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let Some(root) = self.roots.first().and_then(|r| std::fs::canonicalize(r).ok()) else { return err(500, "no projects folder") };
+        let Some(name) = from.file_name() else { return err(400, "that's the projects folder") };
+        let to = parent.join(name);
+        if parent.starts_with(&from) {
+            return err(400, "a project can't go inside itself");
+        }
+        let (old, new) = (rel_of(&root, &from).unwrap_or_default(), rel_of(&root, &to).unwrap_or_default());
+        let folder = rel_of(&root, &parent).unwrap_or_default();
+        if to == from {
+            return ok(json!({"project_id": make_id(0, &new), "folder": folder, "documents": {}}));
+        }
+        if to.exists() {
+            return err(409, format!("{new} is already there"));
+        }
+        let docs: Vec<String> = self.scan().into_iter().filter(|(r, rel, _)| *r == 0 && rel.starts_with(&format!("{old}/"))).map(|(_, rel, _)| rel).collect();
+        if let Err(e) = std::fs::rename(&from, &to) {
+            return err(500, format!("can't move {old}: {e}"));
+        }
+        let mut moved = serde_json::Map::new();
+        {
+            let mut moves = self.moves.lock().unwrap();
+            for rel in &docs {
+                let now = format!("{new}{}", &rel[old.len()..]);
+                moved.insert(make_id(0, rel), json!(make_id(0, &now)));
+                moves.insert((0, rel.clone()), now);
+            }
+            let saved: HashMap<&str, &str> = moves.iter().filter(|((r, _), _)| *r == 0).map(|((_, a), b)| (a.as_str(), b.as_str())).collect();
+            if let Err(e) = replace_file(&root.join(MOVES_FILE), serde_json::to_string_pretty(&saved).unwrap_or_default().as_bytes()) {
+                log::warn!("can't remember the move of {old}: {e}");
+            }
+        }
+        self.hashes.lock().unwrap().retain(|p, _| !p.starts_with(&from));
+        ok(json!({"project_id": make_id(0, &new), "folder": folder, "documents": moved}))
     }
 
     fn new_document(&self, pid: &str, name: &str) -> Res {
@@ -1006,6 +1206,53 @@ mod tests {
         // a second project of the same name gets its own folder
         assert_eq!(call("/api/projects", json!({"name": "Gear box", "git": false})).unwrap()["project"], "Gear box 2");
         assert!(c.documents().unwrap().iter().any(|d| d.name == "housing" && d.project == "Gear box"));
+    }
+
+    #[test]
+    fn folders_hold_projects() {
+        let r = start("folders");
+        let c = client(&r);
+        let call = |path: &str, body: Value| -> Result<Value, String> {
+            let resp = ureq::post(&format!("{}{path}", r.url)).set("Authorization", "Bearer secret").send_string(&body.to_string());
+            match resp {
+                Ok(r) => Ok(serde_json::from_str(&r.into_string().unwrap()).unwrap()),
+                Err(ureq::Error::Status(code, _)) => Err(code.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let list = || -> Value { serde_json::from_str(&ureq::get(&format!("{}/api/projects", r.url)).set("Authorization", "Bearer secret").call().unwrap().into_string().unwrap()).unwrap() };
+        assert_eq!(call("/api/folders", json!({"name": "CNC"})).unwrap()["path"], "CNC");
+        assert_eq!(call("/api/folders", json!({"name": "CNC"})).err().as_deref(), Some("409"));
+        // folders are never made inside a project, or outside the projects folder
+        assert_eq!(call("/api/folders", json!({"name": "x", "folder": "bracket"})).err().as_deref(), Some("409"));
+        assert_eq!(call("/api/folders", json!({"name": "x", "folder": "../.."})).err().as_deref(), Some("400"));
+        // a project in a folder that isn't there yet makes it
+        let v = call("/api/projects", json!({"name": "Spindle", "git": false, "folder": "CNC/Fixtures"})).unwrap();
+        assert_eq!((v["project"].as_str(), v["folder"].as_str()), (Some("Spindle"), Some("CNC/Fixtures")));
+        let pid = v["project_id"].as_str().unwrap().to_string();
+        assert!(call(&format!("/api/project/{pid}/documents"), json!({"name": "collet"})).is_ok());
+        let l = list();
+        let folders: Vec<&str> = l["folders"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(folders, ["CNC", "CNC/Fixtures"]);
+        let sp = l["projects"].as_array().unwrap().iter().find(|p| p["name"] == "Spindle").unwrap();
+        assert_eq!((sp["folder"].as_str(), sp["documents"].as_array().unwrap().len()), (Some("CNC/Fixtures"), 2));
+        let docs = c.documents().unwrap();
+        let collet = docs.iter().find(|d| d.name == "collet").unwrap();
+        assert_eq!((collet.project.as_str(), collet.folder.as_str()), ("Spindle", "CNC/Fixtures"));
+        assert_eq!(crate::remote::find(&docs, "CNC/Fixtures/Spindle/collet.json").map(|d| d.id.as_str()), Some(collet.id.as_str()));
+        // a moved project's documents keep answering to their old ids, so open copies still save
+        let old = make_id(0, "bracket/bracket.json");
+        let (_, tag) = c.content(&old, None).unwrap().unwrap();
+        let m = call(&format!("/api/project/{}/move", make_id(0, "bracket")), json!({"folder": "CNC"})).unwrap();
+        assert_eq!(m["documents"][&old], make_id(0, "CNC/bracket/bracket.json"));
+        assert_eq!(call(&format!("/api/project/{}/move", m["project_id"].as_str().unwrap()), json!({"folder": "CNC/bracket/in"})).err().as_deref(), Some("409"));
+        let t2 = c.put(&old, None, crate::workspace::Workspace::default().to_json().as_bytes(), &tag).unwrap();
+        assert_eq!(c.content(&make_id(0, "CNC/bracket/bracket.json"), None).unwrap().unwrap().1, t2);
+        assert!(!r.dir.join("projects/bracket").exists());
+        // and after a restart too
+        let again = Server::new(vec![r.dir.join("projects")], "t".into(), None);
+        assert!(again.resolve(&old).is_some_and(|p| p.ends_with("CNC/bracket/bracket.json")));
+        assert_eq!(list()["projects"].as_array().unwrap().iter().find(|p| p["name"] == "bracket").unwrap()["folder"], "CNC");
     }
 
     #[test]

@@ -390,8 +390,13 @@ fn window(app: &mut App, ctx: &egui::Context) {
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new(&d.name).strong());
+                                                // "in CNC / Spindle": its folders, then its project when not named after it
+                                                let mut place: Vec<&str> = d.folder.split('/').filter(|s| !s.is_empty()).collect();
                                                 if d.project != d.name && !d.project.is_empty() {
-                                                    ui.label(RichText::new(format!("in {}", d.project)).color(theme::muted()));
+                                                    place.push(&d.project);
+                                                }
+                                                if !place.is_empty() {
+                                                    ui.label(RichText::new(format!("in {}", place.join(" / "))).color(theme::muted()));
                                                 }
                                                 if d.git {
                                                     ui.label(RichText::new("git").size(10.5).color(theme::accent()));

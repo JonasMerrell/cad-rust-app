@@ -114,6 +114,14 @@ desktop rCAD and agents paired with the receiver work with it unchanged. It
 also lists project folders (`"projects"` in `/api/projects`) and makes
 documents in them (`POST /api/project/<id>/documents {"name"}`).
 
+Projects can be kept in folders (`CNC/Fixtures/Spindle/Spindle.json`): a folder
+holding a document itself, or a git repository, is a project; any other folder
+is a folder of projects (`"folders"` in `/api/projects`, and each project and
+document says its `"folder"`). `POST /api/folders {"name", "folder"?}` makes one,
+`POST /api/projects` takes a `"folder"` (made if it isn't there yet), and
+`POST /api/project/<id>/move {"folder"}` moves a project; its old document ids
+keep working (`.rcad-moves.json`), so copies open elsewhere still save.
+
     rcad serve --port 8766 [--projects DIR]… [--token-file FILE] [--no-git-sync]
 
 It isn't installed as a service yet; the receiver still serves the phone app.
