@@ -35,6 +35,8 @@ crc32fast = "1"
 i_overlay = "9.1"
 usvg = { version = "0.45", default-features = false }
 ureq = "2.12"
+# `rcad serve`, the project server
+tiny_http = "0.12"
 # sha256 for the etags of documents on another computer (already built for rustls)
 ring = "0.17"
 # client-certificate TLS for the McMaster-Carr API (the same rustls ureq uses, ring only)
