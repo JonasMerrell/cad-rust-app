@@ -346,8 +346,9 @@ impl<'a> Model<'a> {
         let mut best: Option<(f64, Face, usize)> = None;
         for (bi, b) in self.bodies.iter().enumerate() {
             for f in unique_faces(&b.shape) {
-                let d = face_distance(&f, p);
-                let fn_ = face_geom(&f).normal;
+                // the normal where the reference point lies, not the face's average: on a full
+                // cylinder the average cancels to rounding noise and points anywhere
+                let (d, fn_) = face_near(&f, p);
                 let pen = if n.length_squared() > 0.5 && fn_.dot(n) < 0.5 { 1.0 } else { 0.0 };
                 let score = d + pen;
                 if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
@@ -2666,6 +2667,14 @@ fn cone_shape(apex_side: DVec3, dir: DVec3, r_top: f64, r_bottom: f64, h: f64) -
     occ::transform(&s, m, apex_side)
 }
 
+/// Distance from `p` to a face, and the face's outward normal at the nearest triangle.
+fn face_near(f: &Face, p: DVec3) -> (f64, DVec3) {
+    face_tris(f)
+        .iter()
+        .map(|t| (point_triangle_distance(p, t[0], t[1], t[2]), (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero()))
+        .fold((f64::INFINITY, DVec3::ZERO), |a, b| if b.0 < a.0 { b } else { a })
+}
+
 fn face_distance(f: &Face, p: DVec3) -> f64 {
     face_tris(f).iter().map(|t| point_triangle_distance(p, t[0], t[1], t[2])).fold(f64::INFINITY, f64::min)
 }
@@ -4451,8 +4460,12 @@ mod derived_tests {
     use super::*;
     use crate::sketch::{Geom, Sketch};
 
+    /// These tests each set the global STUDIOS, so they run one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn derive_parts_from_another_studio() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         // studio 0: a 10 mm cube
         let mut a = Document::default();
         let mut s = Sketch::default();
@@ -4494,6 +4507,7 @@ mod derived_tests {
 
     #[test]
     fn interference_between_instances() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut a = Document::default();
         let mut s = Sketch::default();
         let p: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
@@ -4516,6 +4530,7 @@ mod derived_tests {
 
     #[test]
     fn assembly_exports_as_one_fused_body() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut a = Document::default();
         let mut s = Sketch::default();
         let p: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
