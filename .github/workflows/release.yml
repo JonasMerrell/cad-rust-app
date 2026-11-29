@@ -35,17 +35,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y cmake libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan1 mesa-vulkan-drivers libwebkit2gtk-4.1-dev
       - name: Build
         run: cargo build --release
+      # rCAD's web page viewer (Mainsail, the CNC's page): its own program, so rcad doesn't need WebKitGTK
+      - name: Build the web viewer (Linux)
+        if: runner.os == 'Linux'
+        run: cargo build --release -p rcad-web
       - name: Test
         run: cargo test --release
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist/rcad
-          cp target/release/rcad dist/rcad/rcad
-          strip dist/rcad/rcad
+          cp target/release/rcad target/release/rcad-web dist/rcad/
+          strip dist/rcad/rcad dist/rcad/rcad-web
           cp LICENSE README.md AGENTS.md SCRIPTING.md .mcp.json dist/rcad/
           cp -r examples dist/rcad/
           cp packaging/linux/rcad.desktop packaging/linux/install.sh dist/rcad/

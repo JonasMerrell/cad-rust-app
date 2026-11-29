@@ -1,0 +1,15 @@
+[package]
+name = "rcad-web"
+version = "0.9.1"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "rCAD's web page viewer (the printer's Mainsail, a CNC's page): its own GTK window with WebKitGTK"
+
+# A program of its own so `rcad` itself never links WebKitGTK: it still starts on a computer without
+# it (the nightly's smoke test runs it on a stock Ubuntu 22.04), and only the viewer needs
+# libwebkit2gtk-4.1 (build: libwebkit2gtk-4.1-dev).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+# v2_30: what Ubuntu 22.04 (2.36 and newer) has
+webkit2gtk = { version = "2.0", features = ["v2_30"] }
+serde_json = "1"

@@ -272,6 +272,21 @@ Haiku, which make the edits and report back. The panel shows each handed-off tas
 and the tokens each model used. Turn it off under "Opus plans, Sonnet and Haiku do the work" in the
 panel's settings to have the chosen model do everything itself.
 
+### Machine web pages
+
+The globe button in the header (also *Web pages* in the document menu and command search) opens the
+web pages of your machines inside rCAD: the 3D printer's Mainsail (`http://192.168.0.169/` to start
+with), the CNC's page, a router. Each page is a live tab in rCAD's web viewer window, with the webcam,
+the temperatures and the buttons working as in a browser, and stays connected while you work in rCAD.
+*Edit web pages…* keeps the list (name and address) in `~/.config/cad-rust-app/web-pages.json`; the CNC
+entry starts without an address for you to fill in. After *Send to slicer* (or saving CAM G-code) a
+button offers the machine's page. rCAD only opens the page: it never uploads or starts a print.
+`rcad web [NAME | URL]` opens a page without the editor.
+
+The viewer is a small separate program, `rcad-web` (WebKitGTK, Linux), in the release next to `rcad`;
+it needs `libwebkit2gtk-4.1` (installed on most desktops; `sudo apt install libwebkit2gtk-4.1-0`).
+Without it, on Windows and on macOS, pages open in the browser instead.
+
 ## The robot arm example
 
 The arm at the top of this page is a full design done in rCAD: a 5-axis desktop arm with a
@@ -311,6 +326,9 @@ Or build from source:
 
     cargo build --release        # the first build compiles OpenCascade (about 20 minutes)
     ./target/release/rcad [part.json]
+
+The web viewer is its own program: `cargo build --release -p rcad-web` (Linux; needs
+`libwebkit2gtk-4.1-dev`, on Fedora `webkit2gtk4.1-devel`) puts `rcad-web` next to `rcad`.
 
 `rcad --help` lists the command line modes and `rcad --version` prints the version. Settings, tools
 and templates live in `~/.config/cad-rust-app/`.
@@ -358,6 +376,7 @@ and templates live in `~/.config/cad-rust-app/`.
 | `src/asm_anim.rs`, `src/asm_anim_ui.rs` | motion sliders linked to mates, animation timelines and their sidebar section |
 | `src/drawing.rs`, `src/drawing_ui.rs`, `src/drawing_export.rs` | drawings, the Drawing tab and PDF/DXF/SVG export |
 | `src/web_export.rs`, `src/web_asm.rs` | interactive web page export |
+| `src/web_pages.rs`, `crates/rcad-web` | machine web pages (Mainsail, the CNC) and the WebKitGTK viewer window |
 | `src/stock_size.rs` | raw stock for a part: smallest box or cylinder around it, rounded up to standard metric or imperial plate and bar sizes |
 | `src/stdparts.rs`, `src/stdparts_ui.rs` | standard parts library (dimension tables as custom feature scripts) and its window |
 | `src/grabcad.rs` | GrabCAD search link, ZIP reading, recent downloads |
