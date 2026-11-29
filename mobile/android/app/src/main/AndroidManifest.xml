@@ -45,6 +45,15 @@
             android:exported="false" />
 
         <activity
+            android:name=".PrintActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".SlicePreviewActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+
+        <activity
             android:name=".DocActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"

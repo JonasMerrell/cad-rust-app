@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Receiver tests
-        run: python3 -m unittest capture/receiver/test_receiver.py capture/receiver/test_projects.py
+        run: python3 -m unittest capture/receiver/test_receiver.py capture/receiver/test_projects.py capture/receiver/test_print.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

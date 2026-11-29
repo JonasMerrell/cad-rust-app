@@ -36,6 +36,17 @@ class Prefs(context: Context) {
         get() = sp.getInt("lastPane", 0)
         set(v) = sp.edit().putInt("lastPane", v).apply()
 
+    /** The last process preset, supports ("" = the preset's) and Trad Rack lane (-1 = none) picked for printing. */
+    var printProcess: String
+        get() = sp.getString("printProcess", "") ?: ""
+        set(v) = sp.edit().putString("printProcess", v).apply()
+    var printSupport: String
+        get() = sp.getString("printSupport", "") ?: ""
+        set(v) = sp.edit().putString("printSupport", v).apply()
+    var printLane: Int
+        get() = sp.getInt("printLane", -1)
+        set(v) = sp.edit().putInt("printLane", v).apply()
+
     /** The chat last open for each document, to come back to it. */
     fun chatFor(doc: String): String? = sp.getString("chat:$doc", null)
     fun setChatFor(doc: String, chat: String?) = sp.edit().putString("chat:$doc", chat).apply()
