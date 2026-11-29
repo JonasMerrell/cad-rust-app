@@ -805,8 +805,7 @@ pub fn window(ctx: &egui::Context, id: &str, rect: egui::Rect, report: &Report, 
                             let mut open = n < 2 || ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
                             ui.horizontal(|ui| {
                                 if let Some((k, brief)) = &sec.item {
-                                    badge(ui, *k);
-                                    let head = ui.add(egui::Label::new(RichText::new(&sec.title).size(12.0).strong().color(pal.text)).sense(egui::Sense::click()).truncate());
+                                    // the buttons and the brief first, from the right; the title gets what's left (cut with …)
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui
                                             .add(egui::Button::image(crate::icons::image("close", 12.0).tint(pal.muted)).frame(false))
@@ -822,10 +821,21 @@ pub fn window(ctx: &egui::Context, id: &str, rect: egui::Rect, report: &Report, 
                                             if !open && !brief.is_empty() {
                                                 ui.label(RichText::new(brief).size(12.0).color(pal.text));
                                             }
+                                            let head = ui
+                                                .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                    badge(ui, *k);
+                                                    ui.add(egui::Label::new(RichText::new(&sec.title).size(12.0).strong().color(pal.text)).sense(egui::Sense::click()).truncate())
+                                                })
+                                                .inner;
                                             if more.clicked() || head.clicked() {
                                                 open = !open;
                                                 ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
                                             }
+                                        } else {
+                                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                badge(ui, *k);
+                                                ui.add(egui::Label::new(RichText::new(&sec.title).size(12.0).strong().color(pal.text)).truncate());
+                                            });
                                         }
                                     });
                                 } else {
