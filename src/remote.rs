@@ -180,8 +180,9 @@ pub struct Listing {
     pub documents: Vec<RemoteDoc>,
     #[serde(default)]
     pub projects: Vec<RemoteProject>,
+    /// None from a receiver without folders (no rcad serve behind it).
     #[serde(default)]
-    pub folders: Vec<RemoteFolder>,
+    pub folders: Option<Vec<RemoteFolder>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -208,6 +209,8 @@ pub struct ProjectFile {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RemoteFolder {
+    #[serde(default)]
+    pub id: String,
     pub path: String,
 }
 
@@ -320,6 +323,11 @@ impl Client {
 
     fn get_json(&self, path: &str) -> Result<Value, String> {
         json_of(self.req("GET", path).call().map_err(http_error)?)
+    }
+
+    /// POST a JSON body (folders: new, rename, move, remove; a project's move).
+    pub fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        json_of(self.req("POST", path).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(http_error)?)
     }
 
     /// Every document in the remote computer's project folders, newest first.

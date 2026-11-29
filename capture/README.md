@@ -103,25 +103,36 @@ The APK is signed with `android/app/sideload.keystore`, a deliberately public
 key whose only job is to keep the signature the same between builds so
 updates install over each other.
 
-## rcad serve (the project server, being built)
+## rcad serve (folders of projects)
 
-`rcad serve` is the project server taking over the document routes from
-`rcad_projects.py`, so that netdash becomes the home of all rCAD projects and
-agents and the editor can work on one project at once. It serves the same
-`/api/ping`, `/api/projects` and `/api/doc/<id>/content|files` routes, with the
-same document ids and the same token (`~/.config/rcad-capture/token`), so
-desktop rCAD and agents paired with the receiver work with it unchanged. It
-also lists project folders (`"projects"` in `/api/projects`) and makes
-documents in them (`POST /api/project/<id>/documents {"name"}`).
+`rcad serve` is rCAD's own project server. It runs beside the receiver on
+loopback (`rcad-serve.service`, port 8766), with the same token
+(`~/.config/rcad-capture/token`) and the same document ids, and the receiver
+(`--serve-url http://127.0.0.1:8766`) passes it what is about folders, so the
+phone app, desktop rCAD and agents all go through the one port they are
+paired with. Opening, saving, chats and the phone's pages stay the receiver's.
 
 Projects can be kept in folders (`CNC/Fixtures/Spindle/Spindle.json`): a folder
 holding a document itself, or a git repository, is a project; any other folder
-is a folder of projects (`"folders"` in `/api/projects`, and each project and
-document says its `"folder"`). `POST /api/folders {"name", "folder"?}` makes one,
-`POST /api/projects` takes a `"folder"` (made if it isn't there yet), and
-`POST /api/project/<id>/move {"folder"}` moves a project; its old document ids
-keep working (`.rcad-moves.json`), so copies open elsewhere still save.
+is a folder of projects. Through the receiver:
 
-    rcad serve --port 8766 [--projects DIR]… [--token-file FILE] [--no-git-sync]
+- `GET /api/projects` also has `"folders"` and `"projects"` (each project with
+  its other `"files"`: drawings, exports, renders), and each document says its
+  `"folder"` and real `"project"`.
+- `POST /api/folders {"name", "folder"?}` makes a folder;
+  `POST /api/folder/<id>/rename {"name"}`, `/move {"folder"}` and `/remove`
+  (only an empty one) change one.
+- `POST /api/projects {"name", "folder"?}` makes a project (in that folder,
+  made if it isn't there yet); `POST /api/project/<id>/move {"folder"}` moves one.
+- `GET /api/project/<id>/file/<path>` fetches one of a project's other files.
 
-It isn't installed as a service yet; the receiver still serves the phone app.
+A moved project's old document ids keep working (`.rcad-moves.json` in the
+projects folder, read by both), so copies open elsewhere still save into it.
+Without rcad serve (`--serve-url` left out, or it isn't answering) the
+receiver works as before, with no folders; `/api/ping` says `"folders"`.
+
+    rcad serve --port 8766 [--bind 127.0.0.1] [--projects DIR]… [--token-file FILE] [--no-git-sync]
+
+Install: copy `rcad` to `~/.local/share/rcad-serve/bin/rcad` and
+`rcad-serve.service` to `~/.config/systemd/user/`, then
+`systemctl --user daemon-reload && systemctl --user enable --now rcad-serve`.

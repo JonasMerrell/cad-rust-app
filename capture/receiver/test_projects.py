@@ -462,6 +462,64 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual((sec["Parts"]["rows"][0]["name"], sec["Parts"]["rows"][0]["sub"]), ("U1 NE555", "SOIC-8 · C46749"))
         self.assertEqual(sec["Nets"]["rows"][0]["sub"], "U1.3, R3.1 · 19.1 mm")
 
+    def test_folders_go_to_rcad_serve(self):
+        did = self.doc()[0]["id"]
+        # without rcad serve: no folders, and asking for one says why
+        self.assertNotIn("folders", self.req("GET", "/api/projects")[1])
+        self.assertEqual(self.req("POST", "/api/folders", {"name": "CNC"})[0], 503)
+        seen = []
+
+        import http.server
+
+        class Serve(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, code, body, ctype="application/json"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization")))
+                if self.path == "/api/projects":
+                    self.answer(200, json.dumps({"documents": [{"id": did, "project": "Bracket", "folder": "CNC"}],
+                                                 "projects": [{"id": "0-x", "name": "Bracket", "folder": "CNC"}],
+                                                 "folders": [{"id": "0-y", "path": "CNC"}]}).encode())
+                else:
+                    self.answer(200, b"%PDF", "application/pdf")
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(("POST", self.path, json.loads(body)))
+                self.answer(200, json.dumps({"id": "0-y", "path": "CNC"}).encode())
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), Serve)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.shutdown)
+        r.Handler.app.projects.serve_url = f"http://127.0.0.1:{fake.server_address[1]}"
+        st, res = self.req("GET", "/api/projects")
+        self.assertEqual(st, 200)
+        self.assertEqual((res["documents"][0]["project"], res["documents"][0]["folder"]), ("Bracket", "CNC"))
+        self.assertEqual([f["path"] for f in res["folders"]], ["CNC"])
+        self.assertEqual(seen[-1][2], "Bearer tok", "the caller's token goes along")
+        self.assertEqual(self.req("POST", "/api/folders", {"name": "CNC"}), (200, {"id": "0-y", "path": "CNC"}))
+        self.assertEqual(seen[-1], ("POST", "/api/folders", {"name": "CNC"}))
+        self.req("POST", "/api/folder/0-y/rename", {"name": "Mill"})
+        self.assertEqual(seen[-1][1], "/api/folder/0-y/rename")
+        self.assertEqual(self.req("GET", "/api/project/0-x/file/a%20b.pdf", raw=True), (200, "%PDF"))
+        self.assertEqual(seen[-1][1], "/api/project/0-x/file/a%20b.pdf")
+        # a project rcad serve moved: its documents keep their ids here too
+        os.makedirs(os.path.join(self.projects_dir, "CNC"))
+        os.rename(os.path.join(self.projects_dir, "Bracket"), os.path.join(self.projects_dir, "CNC", "Bracket"))
+        with open(os.path.join(self.projects_dir, ".rcad-moves.json"), "w") as f:
+            json.dump({"Bracket/bracket.json": "CNC/Bracket/bracket.json"}, f)
+        st, body = self.req("GET", f"/api/doc/{did}/content", raw=True)
+        self.assertEqual(st, 200)
+        self.assertIn("cad-rust-app/workspace-1", body)
+
     def test_ids_stay_inside_the_project_folders(self):
         outside = os.path.join(self.tmp, "secret.json")
         with open(outside, "w") as f:

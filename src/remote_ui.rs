@@ -40,6 +40,12 @@ pub struct RemoteUi {
     /// The paired computer's files (the last list stays shown while a new one is fetched).
     list: Option<Result<Listing, String>>,
     list_rx: Rx<Result<Listing, String>>,
+    /// A change to the folders being asked for, the request under way, and why the last one failed.
+    edit: Option<Edit>,
+    edit_rx: Rx<Result<String, String>>,
+    edit_error: Option<String>,
+    /// The name field has been focused once (so Enter can take focus away and submit).
+    edit_focused: bool,
     /// A project file being fetched ("<project id>/<path>") and where it went.
     downloading: Option<(String, Receiver<Result<PathBuf, String>>)>,
     filter: String,
@@ -191,6 +197,26 @@ fn poll_results(app: &mut App) {
             app.remote.list = Some(res);
         }
     }
+    if let Some(rx) = &app.remote.edit_rx {
+        if let Ok(res) = rx.try_recv() {
+            app.remote.edit_rx = None;
+            match res {
+                Ok(done) => {
+                    app.remote.edit = None;
+                    app.remote.edit_error = None;
+                    app.flash_info(done, Some(Duration::from_secs(3)));
+                    load_docs(app);
+                }
+                Err(e) => {
+                    if app.remote.edit.is_some() {
+                        app.remote.edit_error = Some(e);
+                    } else {
+                        app.flash(e, ToastKind::Error);
+                    }
+                }
+            }
+        }
+    }
     if let Some((_, rx)) = &app.remote.downloading {
         if let Ok(res) = rx.try_recv() {
             app.remote.downloading = None;
@@ -312,6 +338,8 @@ struct Dir {
     files: Vec<(String, String, ProjectFile)>,
     /// This folder is a project: its id (None from a receiver that doesn't list projects) and git.
     project: Option<(Option<String>, bool)>,
+    /// A folder of projects' id (from rcad serve, which can rename, move and remove it).
+    folder_id: Option<String>,
 }
 
 impl Dir {
@@ -327,8 +355,11 @@ impl Dir {
 /// The file tree of a listing: folders, projects, then documents and other files.
 fn tree(l: &Listing) -> Dir {
     let mut top = Dir::default();
-    for f in &l.folders {
-        top.at(&f.path);
+    for f in l.folders.iter().flatten() {
+        let d = top.at(&f.path);
+        if !f.id.is_empty() {
+            d.folder_id = Some(f.id.clone());
+        }
     }
     for p in &l.projects {
         let path = if p.folder.is_empty() { p.name.clone() } else { format!("{}/{}", p.folder, p.name) };
@@ -359,6 +390,18 @@ struct Picked {
     open: Option<RemoteDoc>,
     /// (project id, path in it, file name)
     download: Option<(String, String, String)>,
+    edit: Option<Edit>,
+    /// An empty folder to remove: (its id, its path)
+    remove: Option<(String, String)>,
+}
+
+/// A change to the server's folders being asked for in a small window.
+#[derive(Clone)]
+pub enum Edit {
+    NewFolder { parent: String, name: String },
+    Rename { id: String, path: String, name: String },
+    /// A project (`project`) or a folder, into the folder `target` ("" for the top).
+    Move { project: bool, id: String, path: String, target: String },
 }
 
 /// The start screen's tab of the paired computer's projects: pairing first, then the file tree.
@@ -427,6 +470,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     if ui.add_enabled(r.list_rx.is_none(), egui::Button::new("Refresh")).clicked() {
                         reload = true;
                     }
+                    // folders need rcad serve behind the receiver
+                    if matches!(&r.list, Some(Ok(l)) if l.folders.is_some()) && ui.button("New folder…").clicked() {
+                        picked.edit = Some(Edit::NewFolder { parent: String::new(), name: String::new() });
+                    }
                     if r.list_rx.is_some() && r.list.is_some() {
                         ui.spinner();
                     }
@@ -447,7 +494,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     }
                     Some(Ok(list)) => {
                         let f = r.filter.trim().to_lowercase();
-                        let state = RowState { opening: r.opening.as_ref().map(|(id, _)| id.clone()), downloading: r.downloading.as_ref().map(|(k, _)| k.clone()) };
+                        let state = RowState { opening: r.opening.as_ref().map(|(id, _)| id.clone()), downloading: r.downloading.as_ref().map(|(k, _)| k.clone()), manage: list.folders.is_some() };
                         if f.is_empty() {
                             let top = tree(list);
                             if top.dirs.is_empty() && top.docs.is_empty() {
@@ -506,12 +553,108 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     if let Some((pid, rel, name)) = picked.download {
         download(app, pid, rel, name);
     }
+    if let Some(e) = picked.edit {
+        app.remote.edit = Some(e);
+        app.remote.edit_error = None;
+        app.remote.edit_focused = false;
+    }
+    if let Some((id, path)) = picked.remove {
+        app.remote.edit_rx = with_client(app, move |c| c.post_json(&format!("/api/folder/{id}/remove"), &serde_json::json!({})).map(|_| format!("Removed the folder {path}")), Err);
+    }
+    edit_window(app, &ctx);
+}
+
+/// The small window asking for a folder's name, or which folder to move something into.
+fn edit_window(app: &mut App, ctx: &egui::Context) {
+    let Some(mut edit) = app.remote.edit.clone() else { return };
+    let folders: Vec<String> = match &app.remote.list {
+        Some(Ok(l)) => l.folders.iter().flatten().map(|f| f.path.clone()).collect(),
+        _ => vec![],
+    };
+    let busy = app.remote.edit_rx.is_some();
+    let (title, verb) = match &edit {
+        Edit::NewFolder { .. } => ("New folder".to_string(), "Make"),
+        Edit::Rename { path, .. } => (format!("Rename {}", path.rsplit('/').next().unwrap_or(path)), "Rename"),
+        Edit::Move { path, .. } => (format!("Move {}", path.rsplit('/').next().unwrap_or(path)), "Move"),
+    };
+    let mut go = false;
+    let mut cancel = false;
+    egui::Window::new(title).id(egui::Id::new("remote-folder-edit")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        ui.set_min_width(320.0);
+        theme::field_style(ui);
+        let place = |p: &str| if p.is_empty() { "the top".to_string() } else { p.replace('/', " / ") };
+        match &mut edit {
+            Edit::NewFolder { parent, name } | Edit::Rename { path: parent, name, .. } => {
+                if matches!(app.remote.edit, Some(Edit::NewFolder { .. })) {
+                    muted(ui, format!("In {}", place(parent)));
+                }
+                let r = ui.add(egui::TextEdit::singleline(name).hint_text("Folder name").desired_width(f32::INFINITY));
+                if !app.remote.edit_focused {
+                    r.request_focus();
+                    app.remote.edit_focused = true;
+                }
+                if (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+            }
+            Edit::Move { project, path, target, .. } => {
+                muted(ui, format!("Its documents keep working where they are open: saves follow the {}.", if *project { "project" } else { "folder" }));
+                ui.add_space(4.0);
+                // not into itself, nor into a folder inside it
+                let here = path.clone();
+                egui::ComboBox::from_id_salt("remote-move-target").width(300.0).selected_text(place(target)).show_ui(ui, |ui| {
+                    ui.selectable_value(target, String::new(), "the top");
+                    for f in folders.iter().filter(|f| **f != here && !f.starts_with(&format!("{here}/"))) {
+                        ui.selectable_value(target, f.clone(), place(f));
+                    }
+                });
+            }
+        }
+        if let Some(e) = &app.remote.edit_error {
+            ui.label(RichText::new(e).color(theme::error()).size(11.5));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new(verb)).clicked() {
+                go = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+    });
+    if cancel {
+        app.remote.edit = None;
+        app.remote.edit_error = None;
+        return;
+    }
+    app.remote.edit = Some(edit.clone());
+    if !go || busy {
+        return;
+    }
+    use serde_json::json;
+    let (path, body, done) = match edit {
+        Edit::NewFolder { parent, name } => ("/api/folders".to_string(), json!({"name": name, "folder": parent}), format!("Made the folder {}", name.trim())),
+        Edit::Rename { id, name, .. } => (format!("/api/folder/{id}/rename"), json!({"name": name}), format!("Renamed it {}", name.trim())),
+        Edit::Move { project, id, path, target } => (
+            format!("/api/{}/{id}/move", if project { "project" } else { "folder" }),
+            json!({"folder": target}),
+            format!("Moved {} to {}", path.rsplit('/').next().unwrap_or(&path), if target.is_empty() { "the top".to_string() } else { target.replace('/', " / ") }),
+        ),
+    };
+    app.remote.edit_error = None;
+    app.remote.edit_rx = with_client(app, move |c| c.post_json(&path, &body).map(|_| done), Err);
 }
 
 /// What rows show as under way.
 struct RowState {
     opening: Option<String>,
     downloading: Option<String>,
+    /// The server has folders (rcad serve): new, rename, move, remove.
+    manage: bool,
 }
 
 fn show_dir(ui: &mut egui::Ui, dir: &Dir, path: &str, st: &RowState, picked: &mut Picked) {
@@ -535,10 +678,15 @@ fn show_dir(ui: &mut egui::Ui, dir: &Dir, path: &str, st: &RowState, picked: &mu
                 }
                 let n = d.count();
                 muted(ui, if d.project.is_some() { format!("{n} file{}", if n == 1 { "" } else { "s" }) } else { format!("{} item{}", d.dirs.len() + d.docs.len(), if d.dirs.len() + d.docs.len() == 1 { "" } else { "s" }) });
-                // a project's own document (named after it) opens from its row
-                if let Some(main) = d.project.as_ref().and(d.docs.iter().find(|x| x.name == *name)) {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| open_button(ui, main, st, picked));
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if st.manage {
+                        dir_menu(ui, d, &here, picked);
+                    }
+                    // a project's own document (named after it) opens from its row
+                    if let Some(main) = d.project.as_ref().and(d.docs.iter().find(|x| x.name == *name)) {
+                        open_button(ui, main, st, picked);
+                    }
+                });
             })
             .body(|ui| show_dir(ui, d, &here, st, picked));
     }
@@ -548,6 +696,39 @@ fn show_dir(ui: &mut egui::Ui, dir: &Dir, path: &str, st: &RowState, picked: &mu
     for (pid, rel, f) in files {
         file_row(ui, pid, rel, f, None, st, picked);
     }
+}
+
+/// A folder's or project's "⋯" menu: new folder inside, rename, move, remove (folders), move (projects).
+fn dir_menu(ui: &mut egui::Ui, d: &Dir, path: &str, picked: &mut Picked) {
+    let (id, project) = match (&d.project, &d.folder_id) {
+        (Some((Some(pid), _)), _) => (pid.clone(), true),
+        (None, Some(fid)) => (fid.clone(), false),
+        _ => return,
+    };
+    let parent = path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+    ui.menu_image_button(icons::image("more", 15.0).tint(theme::muted()), |ui| {
+        if !project {
+            if ui.button("New folder inside…").clicked() {
+                picked.edit = Some(Edit::NewFolder { parent: path.to_string(), name: String::new() });
+                ui.close();
+            }
+            if ui.button("Rename…").clicked() {
+                picked.edit = Some(Edit::Rename { id: id.clone(), path: path.to_string(), name: path.rsplit('/').next().unwrap_or(path).to_string() });
+                ui.close();
+            }
+        }
+        if ui.button("Move to folder…").clicked() {
+            picked.edit = Some(Edit::Move { project, id: id.clone(), path: path.to_string(), target: parent.clone() });
+            ui.close();
+        }
+        if !project {
+            let empty = d.dirs.is_empty() && d.count() == 0;
+            if ui.add_enabled(empty, egui::Button::new("Remove")).on_disabled_hover_text("Only an empty folder can be removed").clicked() {
+                picked.remove = Some((id.clone(), path.to_string()));
+                ui.close();
+            }
+        }
+    });
 }
 
 fn open_button(ui: &mut egui::Ui, d: &RemoteDoc, st: &RowState, picked: &mut Picked) {

@@ -43,6 +43,16 @@ token as the Capture app). Standard library only.
     GET  /api/doc/<id>/files/<dir>/<file>   one of those; PUT one of its chats (If-Match, or
                                             If-None-Match: * for a new one)
 
+    Folders of projects, moves and a project's other files are rcad serve's (src/serve.rs), which
+    runs beside this on loopback (--serve-url); these are passed on to it:
+
+    POST /api/folders, /api/folder/<id>/(rename|move|remove), /api/project/<id>/(move|documents)
+    GET  /api/project/<id>/file/<path>
+    POST /api/projects                      (with a "folder", or always while rcad serve is up)
+
+    and GET /api/projects adds its "folders" and "projects", and each document's real "project"
+    and "folder". Without rcad serve everything else here works as before, with no folders.
+
     GET  /api/github                        the GitHub account rCAD on netdash is signed in with
     POST /api/github/login                  start signing in: {"user_code", "verification_uri", "expires_in", "interval"}
     POST /api/github/login/poll             {"state": "waiting"|"slow_down"|"done", "login"}
@@ -76,11 +86,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 DOC_MARK = b'"cad-rust-app/'
 SKIP_DIRS = {"target", "node_modules", "__pycache__", "rcad-scan"}
-MAX_DEPTH = 4
+MAX_DEPTH = 8  # folders of projects (CNC/Fixtures/<project>), then the project's own folders
+MOVES_FILE = ".rcad-moves.json"  # rcad serve's record of moved projects' old document paths
 CACHE_DIR = os.path.expanduser("~/.cache/rcad-mobile")
 JOB_KEEP_SECS = 3600
 EXPORT_TIMEOUT = 15 * 60
@@ -399,8 +412,9 @@ class Job:
 
 
 class Projects:
-    def __init__(self, roots=None, rcad=None, model=None, auth=None):
+    def __init__(self, roots=None, rcad=None, model=None, auth=None, serve_url=None):
         roots = roots or default_roots()
+        self.serve_url = (serve_url or "").rstrip("/") or None
         self.roots = [os.path.abspath(os.path.expanduser(r)) for r in roots]
         self.rcad_hint = rcad
         self.model = model
@@ -436,10 +450,55 @@ class Projects:
         except (ValueError, UnicodeDecodeError):
             return None
         root = os.path.realpath(self.roots[i])
-        path = os.path.realpath(os.path.join(root, rel))
-        if not path.startswith(root + os.sep) or not path.endswith(".json") or not os.path.isfile(path):
-            return None
-        return path
+        for _ in range(16):
+            path = os.path.realpath(os.path.join(root, rel))
+            if path.startswith(root + os.sep) and path.endswith(".json") and os.path.isfile(path):
+                return path
+            # a document of a project rcad serve moved keeps its old id
+            rel = self.moves(root).get(rel)
+            if not rel:
+                return None
+        return None
+
+    @staticmethod
+    def moves(root):
+        try:
+            with open(os.path.join(root, MOVES_FILE)) as f:
+                m = json.load(f)
+            return m if isinstance(m, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    # ---------------------------------------------------------------- rcad serve
+
+    def to_serve(self, method, path, auth, body=None, timeout=15):
+        """A request to rcad serve: (status, response) with the response still to be read (and
+        closed), or (None, error text) when it can't be reached."""
+        if not self.serve_url:
+            return None, "folders need rcad serve, which isn't set up on this computer"
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.serve_url + path, data=data, method=method, headers={"Authorization": auth or ""})
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout)
+            return r.status, r
+        except urllib.error.HTTPError as e:
+            return e.code, e
+        except (OSError, ValueError) as e:
+            return None, f"rcad serve isn't answering: {e}"
+
+    def serve_json(self, method, path, auth, body=None, timeout=15):
+        """rcad serve's JSON answer: (status, object); 503 when it can't be reached."""
+        code, r = self.to_serve(method, path, auth, body, timeout)
+        if code is None:
+            return 503, {"error": r}
+        with r:
+            raw = r.read()
+        try:
+            return code, json.loads(raw or b"{}")
+        except ValueError:
+            return 502, {"error": "rcad serve gave something that isn't JSON"}
 
     def scan(self):
         out = []
@@ -530,10 +589,23 @@ class Projects:
         m = re.search(r'\[remote "origin"\][^\[]*?^\s*url\s*=\s*(\S+)', cfg, re.M)
         return short_repo(m.group(1)) if m else None
 
-    def list_docs(self):
+    def list_docs(self, auth=None):
         docs = [self.summary(i, rel, p) for i, rel, p in self.scan()]
         docs.sort(key=lambda d: -d["modified"])
-        return {"roots": self.roots, "documents": docs, "rcad": bool(self.rcad), "claude": bool(shutil.which("claude"))}
+        out = {"roots": self.roots, "documents": docs, "rcad": bool(self.rcad), "claude": bool(shutil.which("claude"))}
+        if self.serve_url:
+            # rcad serve knows the folders and which folder is a project
+            code, more = self.serve_json("GET", "/api/projects", auth, timeout=10)
+            if code == 200:
+                by_id = {d.get("id"): d for d in more.get("documents") or []}
+                for d in docs:
+                    s = by_id.get(d["id"])
+                    if s:
+                        d["project"] = s.get("project", d["project"])
+                        d["folder"] = s.get("folder", "")
+                out["projects"] = more.get("projects") or []
+                out["folders"] = more.get("folders") or []
+        return out
 
     def doc_detail(self, did):
         path = self.resolve(did)
@@ -2073,12 +2145,32 @@ def handle(h, method, p, projects, body=None):
     body = body or {}
     q = urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query)
     qi = lambda k: int(q[k][0]) if k in q and q[k][0].lstrip("-").isdigit() else None
+    auth = h.headers.get("Authorization")
     if p == ["api", "projects"]:
         if method == "GET":
-            h.send_json(200, projects.list_docs())
+            h.send_json(200, projects.list_docs(auth))
+        elif projects.serve_url:
+            h.send_json(*projects.serve_json("POST", "/api/projects", auth, body, timeout=60))
         else:
             did, err = projects.new_project(body.get("name"))
             h.send_json(200 if did else 400, {"id": did} if did else {"error": err})
+        return True
+    # folders, moves and projects' other files: rcad serve's
+    if method == "POST" and (p == ["api", "folders"] or (len(p) == 4 and p[1] == "folder") or (len(p) == 4 and p[1] == "project" and p[3] in ("move", "documents"))) and p[0] == "api":
+        h.send_json(*projects.serve_json("POST", h.path, auth, body, timeout=60))
+        return True
+    if method == "GET" and len(p) >= 5 and p[:2] == ["api", "project"] and p[3] == "file":
+        code, r = projects.to_serve("GET", h.path, auth, timeout=60)
+        if code is None:
+            h.send_json(503, {"error": r})
+            return True
+        with r:
+            h.send_response(code)
+            for k in ("Content-Type", "Content-Length", "ETag", "X-Rcad-Modified"):
+                if r.headers.get(k):
+                    h.send_header(k, r.headers.get(k))
+            h.end_headers()
+            shutil.copyfileobj(r, h.wfile, 1 << 20)
         return True
     if p[:2] == ["api", "github"]:
         rest = p[2:]

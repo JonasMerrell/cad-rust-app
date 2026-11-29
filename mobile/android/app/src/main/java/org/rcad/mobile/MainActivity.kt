@@ -177,7 +177,7 @@ class MainActivity : Activity() {
     private fun show() {
         list.removeAllViews()
         val q = search.text.toString().trim().lowercase()
-        val shown = docs.filter { q.isEmpty() || it.optString("name").lowercase().contains(q) || it.optString("project").lowercase().contains(q) }
+        val shown = docs.filter { q.isEmpty() || it.optString("name").lowercase().contains(q) || it.optString("project").lowercase().contains(q) || it.optString("folder").lowercase().contains(q) }
         if (shown.isEmpty() && docs.isNotEmpty()) list.addView(Ui.text(this, "No document matches.", 14f, Ui.MUTED).apply { setPadding(Ui.dp(context, 14), Ui.dp(context, 14), 0, 0) })
         if (docs.isEmpty() && prefs.paired && !loading) {
             list.addView(Ui.text(this, "No rCAD documents in netdash's project folders yet. Tap New project to start one, open one from GitHub (the branch button), or save a document into rCAD Projects on netdash.", 14f, Ui.MUTED)
@@ -190,8 +190,11 @@ class MainActivity : Activity() {
         val name = d.optString("name")
         val project = d.optString("project")
         val chats = d.optInt("chats")
+        // where it is: its folders on netdash ("CNC / Fixtures"), then its project when not named after it
+        val place = d.optString("folder").split('/').filter { it.isNotEmpty() }.toMutableList()
+        if (project.isNotEmpty() && project != name) place.add(project)
         val sub = buildList {
-            if (project.isNotEmpty() && project != name) add(project)
+            if (place.isNotEmpty()) add(place.joinToString(" / "))
             add(Ui.ago(d.optLong("modified")))
             if (chats > 0) add("$chats chat${if (chats == 1) "" else "s"}")
             val remote = d.optString("remote").takeIf { it.isNotEmpty() && it != "null" }
