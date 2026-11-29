@@ -67,6 +67,10 @@ fn commands(app: &App) -> Vec<Cmd> {
             v.push(cmd("Pencil", "View", "pencil", Some("P"), "draw sketch markup claude", Action::Run(crate::notes::toggle_pencil)));
             let label = if app.isolation.is_some() { "Exit isolate" } else { "Isolate selected parts" };
             v.push(cmd(label, "View", "isolate", Some("I"), "only show hide others focus solo", Action::Run(|a| a.toggle_isolate())));
+            let label = if app.doc.view.hide_sketches { "Show all sketches" } else { "Hide all sketches" };
+            v.push(cmd(label, "View", "sketch", Some("Shift+K"), "hide show sketches visibility", Action::Run(|a| a.toggle_hide_sketches())));
+            let label = if app.doc.view.hide_refs { "Show reference geometry" } else { "Hide reference geometry" };
+            v.push(cmd(label, "View", "planeSheet", Some("Shift+P"), "hide show planes origin axes helix construction reference visibility", Action::Run(|a| a.toggle_hide_refs())));
             v.push(cmd(
                 "X-ray",
                 "View",

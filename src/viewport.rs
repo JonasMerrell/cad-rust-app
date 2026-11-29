@@ -309,7 +309,7 @@ pub fn pick(app: &App, s: Vec2) -> Option<Ref> {
     }
     // curve features
     let mut best: Option<(f32, Ref)> = None;
-    for c in &app.result.curves {
+    for c in app.result.curves.iter().filter(|c| !curve_hidden(app, c.feature)) {
         let pts: Vec<Vec2> = c.pts.iter().map(|p| cam.project(Vec3::from(*p))).collect();
         for w in pts.windows(2) {
             let d = seg_px(w[0], w[1]);
@@ -543,6 +543,11 @@ fn can_multi(picks: &[Ref], r: &Ref) -> bool {
 pub fn rolled_ids(app: &App) -> std::collections::HashSet<u64> {
     let rb = app.doc.rollback_index();
     app.doc.features.iter().enumerate().filter(|(i, f)| *i >= rb || f.suppressed).map(|(_, f)| f.id).collect()
+}
+
+/// A curve feature (helix) out of sight: hidden, or left out by the view filter or an isolation.
+fn curve_hidden(app: &App, feature: u64) -> bool {
+    app.doc.feature(feature).is_some_and(|f| app.feature_hidden(f))
 }
 
 pub fn plane_size(app: &App) -> f32 {
@@ -796,7 +801,7 @@ fn build_scene(app: &App) -> SceneData {
     }
 
     // curve features (helices)
-    for c in &app.result.curves {
+    for c in app.result.curves.iter().filter(|c| !curve_hidden(app, c.feature)) {
         let r = Ref::Curve { feature: c.feature };
         let col = if is_picked(app, &r) {
             vp::picked()
@@ -1190,6 +1195,19 @@ pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
                     if btn(ui, "display", tip, on).clicked() {
                         app.session.render_mode = (app.session.render_mode + 1) % 3;
                         app.scene_dirty = true;
+                    }
+                    let v = app.doc.view;
+                    let tip = if v.hide_sketches { "All sketches hidden: click to show them (Shift+K)" } else { "Hide all sketches (Shift+K)" };
+                    if btn(ui, "sketch", tip, v.hide_sketches).clicked() {
+                        app.toggle_hide_sketches();
+                    }
+                    let tip = if v.hide_refs {
+                        "Reference geometry hidden (origin, planes, helices): click to show it (Shift+P)"
+                    } else {
+                        "Hide reference geometry: the origin, planes and helices (Shift+P)"
+                    };
+                    if btn(ui, "planeSheet", tip, v.hide_refs).clicked() {
+                        app.toggle_hide_refs();
                     }
                     if btn(ui, "dimension", "Show dimensions on the model", app.show_dims).clicked() {
                         app.show_dims = !app.show_dims;

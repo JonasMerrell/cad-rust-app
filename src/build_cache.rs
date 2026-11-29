@@ -63,12 +63,12 @@ impl Write for Fnv {
 pub fn key(doc: &Document, studios: impl FnOnce() -> String) -> u64 {
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     let _ = write!(h, "rcad {} build {FORMAT}\n", env!("CARGO_PKG_VERSION"));
-    // notes don't change the geometry
+    // notes and the view filter don't change the geometry
     let stripped;
-    let doc = if doc.notes.is_empty() {
+    let doc = if doc.notes.is_empty() && doc.view.is_default() {
         doc
     } else {
-        stripped = Document { notes: vec![], ..doc.clone() };
+        stripped = Document { notes: vec![], view: Default::default(), ..doc.clone() };
         &stripped
     };
     let _ = serde_json::to_writer(&mut h, doc);

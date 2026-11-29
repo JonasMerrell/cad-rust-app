@@ -1857,7 +1857,7 @@ fn resume_enabled() -> bool {
 fn feature_hashes(doc: &Document, skip: &[FeatId]) -> Vec<u64> {
     use std::hash::Hasher;
     // the settings features are built with, without what doesn't change the geometry
-    let settings = Document { features: vec![], rollback: None, next_id: 0, notes: vec![], parts: Default::default(), decals: vec![], hidden_defaults: vec![], ..doc.clone() };
+    let settings = Document { features: vec![], rollback: None, next_id: 0, notes: vec![], parts: Default::default(), decals: vec![], hidden_defaults: vec![], view: Default::default(), ..doc.clone() };
     let mut h = crate::cam_sim_cache::Fnv::default();
     h.write(serde_json::to_string(&settings).unwrap_or_default().as_bytes());
     h.write(serde_json::to_string(skip).unwrap_or_default().as_bytes());
