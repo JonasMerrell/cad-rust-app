@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const MODELS: &[(&str, &str)] =
-    &[("claude-opus-5-5", "Claude Opus 5.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-fable-5-1", "Claude Fable 5.1")];
+    &[("claude-opus-5-5", "Claude Opus 5.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-fable-5-2", "Claude Fable 5.2")];
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 const API_URL: &str = "https://api.anthropic.com";
@@ -152,7 +152,17 @@ fn settings_path() -> Option<PathBuf> {
 }
 
 pub fn load_settings() -> Settings {
-    settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let mut s: Settings = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    s.model = current_model(&s.model).to_string();
+    s
+}
+
+/// A model id saved before its newer version replaced it in [`MODELS`], moved to the new one.
+fn current_model(id: &str) -> &str {
+    match id {
+        "claude-fable-5-1" => "claude-fable-5-2",
+        _ => id,
+    }
 }
 
 /// Save the settings (with the API key) readable by the user only.
@@ -1731,8 +1741,10 @@ mod tests {
         assert!(s.delegates());
         s.model = "claude-sonnet-5-5".into();
         assert!(!s.delegates());
-        s.model = "claude-fable-5-1".into();
+        s.model = "claude-fable-5-2".into();
         assert!(s.delegates());
+        assert_eq!(current_model("claude-fable-5-1"), "claude-fable-5-2");
+        assert_eq!(current_model("claude-opus-5-5"), "claude-opus-5-5");
         s.delegate = false;
         assert!(!s.delegates());
         // settings saved before the option existed turn it on
