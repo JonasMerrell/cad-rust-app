@@ -26,6 +26,8 @@ enum Action {
     CamOp(OpKind),
     Tab(Tab),
     Run(fn(&mut App)),
+    /// Open page i of the web pages list.
+    Web(usize),
 }
 
 #[derive(Clone)]
@@ -296,6 +298,10 @@ fn commands(app: &App) -> Vec<Cmd> {
     v.push(cmd("Keyboard shortcuts", "Help", "keyboard", Some("F1"), "keys help hotkeys list", Action::Run(|a| a.session.show_shortcuts = true)));
     v.push(cmd("New document", "File", "file", Some("Ctrl+N"), "new part blank start", Action::Run(|a| a.guard(crate::session::Pending::New))));
     v.push(cmd("Version control (git)", "File", "branch", None, "git github history commit push pull track changes versions repository", Action::Run(crate::vcs_ui::toggle)));
+    for (i, p) in app.web.list().iter().enumerate() {
+        v.push(cmd(format!("Open {}", p.name), "Web", "globe", None, "web page browser mainsail fluidd klipper printer cnc machine webcam status", Action::Web(i)));
+    }
+    v.push(cmd("Web pages…", "Web", "globe", None, "web page browser mainsail printer cnc address url list edit settings", Action::Run(crate::web_pages::open_editor)));
     v.push(cmd("Open from another computer…", "File", "desktop", None, "netdash remote network lan computer receiver pair server share open save", Action::Run(crate::remote_ui::open_window)));
     v.push(cmd("Open from GitHub…", "File", "branch", None, "github clone repository project sync another computer device download", Action::Run(crate::github_ui::open_repos)));
     v.push(cmd("GitHub account", "File", "branch", None, "github sign in login link account token oauth sign out", Action::Run(crate::github_ui::open_account)));
@@ -535,6 +541,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             Action::CamOp(k) => crate::cam_ui::add_op(app, k),
             Action::Tab(t) => app.switch_tab(t),
             Action::Run(f) => f(app),
+            Action::Web(i) => crate::web_pages::open_index(app, i),
         }
         app.scene_dirty = true;
     } else if close {

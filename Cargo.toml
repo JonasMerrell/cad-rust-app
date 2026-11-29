@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "python", "crates/crackh3d-fe"]
+members = [".", "python", "crates/crackh3d-fe", "crates/rcad-web"]
 
 [package]
 name = "rcad"

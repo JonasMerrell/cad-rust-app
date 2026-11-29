@@ -24,6 +24,7 @@ pub const ICONS: &[(&str, &str)] = &[
     ("library", "M8 3h8l2.5 3-2.5 3H8L5.5 6zM10 9v12h4V9M10 13l4-1M10 17l4-1"),
     ("spline", "M3 17c3-8 6-8 9-3s6 5 9-3M3 17h.01M12 14h.01M21 11h.01"),
     ("plane", "M8 6h13l-5 12H3z"),
+    ("globe", "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"),
     ("desktop", "M3 4h18v12H3zM8 20h8M12 16v4"),
     ("phone", "M7 2h10v20H7zM11 18h2"),
     ("note", "M5 4h14v10l-6 6H5zM13 20v-6h6M8 8.5h8M8 12h5"),

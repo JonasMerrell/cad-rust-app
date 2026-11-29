@@ -2419,6 +2419,8 @@ pub(crate) fn export_dialog(app: &mut App) {
             } else {
                 app.flash_info(format!("Saved {}", p.display()), Some(std::time::Duration::from_secs(3)));
             }
+            // a button to look at the CNC's page, if the list has one with an address
+            crate::web_pages::hint(app, "cnc");
         }
         Err(e) => app.flash(format!("Could not save: {e}"), ToastKind::Error),
     }

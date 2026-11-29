@@ -193,6 +193,8 @@ pub struct App {
     pub photo: crate::photo_ui::PhotoUi,
     pub github: crate::github_ui::GithubUi,
     pub remote: crate::remote_ui::RemoteUi,
+    /// Web pages (the printer's Mainsail, the CNC's page) and the viewer window showing them.
+    pub web: crate::web_pages::WebUi,
     /// The start screen with recent documents.
     pub home: crate::home::HomeUi,
     /// Sketch button pressed with no plane selected: the next planar pick starts the sketch.
@@ -306,6 +308,7 @@ impl App {
             photo: Default::default(),
             github: Default::default(),
             remote: Default::default(),
+            web: Default::default(),
             home: Default::default(),
             awaiting_sketch_plane: false,
             was_narrow: None,
@@ -1336,6 +1339,8 @@ impl App {
                     crate::printing::open_url(&dir.to_string_lossy());
                 }
                 self.flash_info(format!("Sliced: {} · {} g · {} layers · {gcode}", s("time"), s("filament_g"), s("layers")), Some(Duration::from_secs(8)));
+                // a button to look at the printer's page (Mainsail); it uploads nothing
+                crate::web_pages::hint(self, "printer");
             }
             Some(Err(e)) => self.flash(format!("Could not slice: {e}"), ToastKind::Error),
             None => {}
@@ -1664,6 +1669,11 @@ impl App {
                     self.phone = !self.phone;
                     self.sidebar_open = !self.phone;
                 }
+                if !self.phone {
+                    ui.menu_image_button(icons::image("globe", 17.0).tint(theme::text()), |ui| crate::web_pages::menu(self, ui))
+                        .response
+                        .on_hover_text("Web pages: the printer's Mainsail, the CNC's page, …");
+                }
                 if !self.phone && ui.add(egui::Button::image(icons::image("chat", 17.0).tint(theme::text())).selected(self.claude.open)).on_hover_text("Design with Claude (Ctrl+L)").clicked() {
                     crate::claude_ui::toggle(self);
                 }
@@ -1754,6 +1764,7 @@ impl App {
             ui.close();
         }
         ui.menu_image_text_button(icons::image("printer", 15.0).tint(theme::text()), "3D printing settings", |ui| self.print_settings_ui(ui));
+        ui.menu_image_text_button(icons::image("globe", 15.0).tint(theme::text()), "Web pages", |ui| crate::web_pages::menu(self, ui));
         ui.menu_image_text_button(icons::image("view", 15.0).tint(theme::text()), "View", |ui| self.view_items(ui));
         ui.separator();
         ui.add_enabled_ui(self.can_undo(), |ui| {
@@ -3969,6 +3980,7 @@ impl eframe::App for App {
             }
             crate::vcs_ui::frame(self, &ctx);
             crate::remote_ui::frame(self, &ctx);
+            crate::web_pages::frame(self, &ctx);
             crate::session::windows(self, &ctx);
             if ctx.input(|i| i.viewport().title.as_deref() != Some("rCAD")) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("rCAD".into()));
@@ -4075,6 +4087,7 @@ impl eframe::App for App {
         crate::palette::window(self, &ctx);
         crate::vcs_ui::frame(self, &ctx);
         crate::remote_ui::frame(self, &ctx);
+        crate::web_pages::frame(self, &ctx);
         crate::photo_ui::frame(self, &ctx);
         if self.phone && self.sidebar_open {
             self.drawer(&ctx, central.response.rect);
