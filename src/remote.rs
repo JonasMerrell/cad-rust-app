@@ -137,11 +137,20 @@ pub fn parse_pair(link: &str) -> Result<(Vec<String>, String), String> {
 }
 
 /// An address typed in: `192.168.0.247`, `netdash:8765`, `http://…`; port 8765 when none is given.
+/// A name behind an HTTPS proxy (`https://rcad.home.example.com`, or a bare name with dots in a
+/// domain, like `rcad.home.example.com`) keeps the standard HTTPS port.
 pub fn normalize_url(typed: &str) -> String {
     let t = typed.trim().trim_end_matches('/');
-    let with_scheme = if t.contains("://") { t.to_string() } else { format!("http://{t}") };
-    let after = with_scheme.split("://").nth(1).unwrap_or("");
-    if after.contains(':') { with_scheme } else { format!("{with_scheme}:8765") }
+    let host = t.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
+    let is_ip = host.split(':').next().unwrap_or("").parse::<std::net::IpAddr>().is_ok();
+    let with_scheme = if t.contains("://") {
+        t.to_string()
+    } else if !is_ip && !host.contains(':') && host.contains('.') && !host.ends_with(".local") && !host.ends_with(".lan") {
+        format!("https://{t}")
+    } else {
+        format!("http://{t}")
+    };
+    if with_scheme.starts_with("https://") || host.contains(':') { with_scheme } else { format!("{with_scheme}:8765") }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -623,6 +632,12 @@ mod tests {
         assert!(parse_pair("hello").is_err());
         assert_eq!(normalize_url("192.168.0.247"), "http://192.168.0.247:8765");
         assert_eq!(normalize_url("http://netdash:9000/"), "http://netdash:9000");
+        assert_eq!(normalize_url("netdash"), "http://netdash:8765");
+        assert_eq!(normalize_url("netdash.local"), "http://netdash.local:8765");
+        // a name behind an HTTPS proxy keeps port 443
+        assert_eq!(normalize_url("https://rcad.home.example.com/"), "https://rcad.home.example.com");
+        assert_eq!(normalize_url("rcad.home.example.com"), "https://rcad.home.example.com");
+        assert_eq!(normalize_url("https://rcad.home.example.com:8443"), "https://rcad.home.example.com:8443");
         assert_eq!(percent_decode("a%2Fb%zz+c%"), "a/b%zz c%");
     }
 
