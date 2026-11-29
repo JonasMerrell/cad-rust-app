@@ -41,6 +41,17 @@ pub fn shortcut(kind: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether a sketch, plane or helix is left out of sight by an isolation or by the Part Studio's
+/// view filter (hide all sketches / reference geometry), over its own Hide/Show. The sketch being
+/// edited always shows, and so does everything while a feature dialog or a new sketch wants picks
+/// (`picking`).
+pub fn filtered_out(view: doc::ViewFilter, op: &Op, isolating: bool, editing: bool, picking: bool) -> bool {
+    if editing || picking {
+        return false;
+    }
+    isolating || view.hides(op)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -420,13 +431,17 @@ impl App {
         if let Some(s) = &mut self.sketch {
             if let Some(d) = s.undo.pop() {
                 s.redo.push(self.doc.clone());
+                let view = self.doc.view;
                 self.doc = d;
+                self.doc.view = view;
                 crate::sketcher::after_undo(self);
                 self.after_sketch_edit();
                 return;
             }
         }
-        if let Some(d) = self.undo.pop() {
+        if let Some(mut d) = self.undo.pop() {
+            // the view filter is a view setting, not an edit: undo leaves it alone
+            d.view = self.doc.view;
             self.redo.push(std::mem::replace(&mut self.doc, d));
             self.picks.clear();
             self.dialog = None;
@@ -456,13 +471,17 @@ impl App {
         if let Some(s) = &mut self.sketch {
             if let Some(d) = s.redo.pop() {
                 s.undo.push(self.doc.clone());
+                let view = self.doc.view;
                 self.doc = d;
+                self.doc.view = view;
                 crate::sketcher::after_undo(self);
                 self.after_sketch_edit();
                 return;
             }
         }
-        if let Some(d) = self.redo.pop() {
+        if let Some(mut d) = self.redo.pop() {
+            // the view filter is a view setting, not an edit: undo leaves it alone
+            d.view = self.doc.view;
             self.undo.push(std::mem::replace(&mut self.doc, d));
             self.picks.clear();
             self.dialog = None;
@@ -1475,6 +1494,14 @@ impl App {
             crate::workspace::Tab::Pcb(_) => return crate::pcb_ui::shortcuts(self, ctx),
             _ => {}
         }
+        if shift && pressed(Key::K) {
+            self.toggle_hide_sketches();
+            return;
+        }
+        if shift && pressed(Key::P) {
+            self.toggle_hide_refs();
+            return;
+        }
         if self.sketch.is_some() {
             crate::sketcher::shortcuts(self, ctx);
             return;
@@ -1825,6 +1852,18 @@ impl App {
         if ui.button("Zoom to fit (F)").clicked() {
             self.fit_view();
             ui.close();
+        }
+        if matches!(self.tab, crate::workspace::Tab::Studio(_)) {
+            ui.separator();
+            let v = self.doc.view;
+            if ui.button(if v.hide_sketches { "Show all sketches (Shift+K)" } else { "Hide all sketches (Shift+K)" }).clicked() {
+                self.toggle_hide_sketches();
+                ui.close();
+            }
+            if ui.button(if v.hide_refs { "Show reference geometry (Shift+P)" } else { "Hide reference geometry (Shift+P)" }).clicked() {
+                self.toggle_hide_refs();
+                ui.close();
+            }
         }
     }
 
@@ -2189,7 +2228,8 @@ impl App {
             if self.geom_open {
                 let mut toggle: Option<String> = None;
                 let hid = self.doc.hidden_defaults.iter().any(|h| h == "Origin");
-                let resp = tree_row(ui, 1, "origin", "Origin", false, false, false, hid, None).on_hover_text("Origin (0, 0, 0)");
+                let filtered = self.default_filtered();
+                let resp = tree_row(ui, 1, "origin", "Origin", false, false, false, hid || filtered, None).on_hover_text("Origin (0, 0, 0)");
                 if eye_toggle(ui, &resp, resp.rect.right() - 12.0, hid, "eye-origin") {
                     toggle = Some("Origin".into());
                 }
@@ -2204,7 +2244,7 @@ impl App {
                     let picked = self.picks.contains(&r);
                     let label = p.name().trim_end_matches(" plane");
                     let hid = self.doc.hidden_defaults.iter().any(|h| h == label);
-                    let resp = tree_row(ui, 1, "planeSheet", label, picked, false, false, hid, None);
+                    let resp = tree_row(ui, 1, "planeSheet", label, picked, false, false, hid || filtered, None);
                     if eye_toggle(ui, &resp, resp.rect.right() - 12.0, hid, ("eye-plane", label)) {
                         toggle = Some(label.to_string());
                     }
@@ -2286,7 +2326,8 @@ impl App {
             rows.push((i, egui::Rangef::new(ui.cursor().top(), ui.cursor().top() + 24.0)));
             let picked = self.picks.iter().any(|r| matches!(r, Ref::FeaturePlane { feature } if *feature == id));
             let err = self.errors.get(&id).cloned();
-            let resp = tree_row(ui, 0, f.op.kind(), &f.name, picked || editing, i >= rb, f.suppressed, f.hidden, err.as_deref());
+            // left out by the view filter or an isolation: greyed, but its eye keeps its own setting
+            let resp = tree_row(ui, 0, f.op.kind(), &f.name, picked || editing, i >= rb, f.suppressed, f.hidden || self.feature_filtered(f), err.as_deref());
             if matches!(f.op, Op::Sketch { .. } | Op::Plane { .. } | Op::Helix { .. }) && eye_toggle(ui, &resp, resp.rect.right() - 12.0, f.hidden, ("feat-eye", id)) {
                 action = Some(("hide", id));
             }
@@ -2442,9 +2483,15 @@ impl App {
         }
     }
 
-    /// Origin or an origin plane out of sight: hidden, or isolating parts.
+    /// Origin or an origin plane out of sight: hidden, all reference geometry hidden, or isolating parts.
     pub fn default_hidden(&self, name: &str) -> bool {
-        (self.isolated_parts().is_some() && !self.isolation_paused()) || self.doc.hidden_defaults.iter().any(|h| h == name)
+        self.doc.hidden_defaults.iter().any(|h| h == name) || self.default_filtered()
+    }
+
+    /// The origin and origin planes left out by isolating or by hiding all reference geometry
+    /// (whatever their own Hide/Show says).
+    pub fn default_filtered(&self) -> bool {
+        !self.isolation_paused() && (self.isolated_parts().is_some() || self.doc.view.hide_refs)
     }
 
     /// A feature dialog is open or a sketch plane is wanted: sketches and planes (a new sketch's
@@ -2453,9 +2500,59 @@ impl App {
         self.dialog.is_some() || self.awaiting_sketch_plane
     }
 
-    /// A sketch, plane or helix out of sight: hidden, or isolating parts (the sketch being edited still shows).
+    /// A sketch, plane or helix out of sight: hidden, or left out by isolating parts or by hiding
+    /// all sketches or reference geometry (the sketch being edited still shows).
     pub fn feature_hidden(&self, f: &doc::Feature) -> bool {
-        f.hidden || (self.isolated_parts().is_some() && !self.isolation_paused() && self.sketch.as_ref().is_none_or(|s| s.feature != f.id))
+        f.hidden || self.feature_filtered(f)
+    }
+
+    /// Left out of sight by isolating or by the view filter, whatever the feature's own Hide/Show says.
+    pub fn feature_filtered(&self, f: &doc::Feature) -> bool {
+        let editing = self.sketch.as_ref().is_some_and(|s| s.feature == f.id);
+        filtered_out(self.doc.view, &f.op, self.isolated_parts().is_some(), editing, self.isolation_paused())
+    }
+
+    /// Hide or show all sketches of this Part Studio (Shift+K): a view setting, so each sketch's
+    /// own Hide/Show is kept and turning it off shows what showed before.
+    pub fn toggle_hide_sketches(&mut self) {
+        let v = &mut self.doc.view;
+        v.hide_sketches = !v.hide_sketches;
+        let on = v.hide_sketches;
+        self.view_filter_changed();
+        self.flash(if on { "All sketches hidden · Shift+K shows them" } else { "Sketches shown" }, ToastKind::Info);
+    }
+
+    /// Hide or show all reference geometry (Shift+P): the origin and origin planes, plane features, helices.
+    pub fn toggle_hide_refs(&mut self) {
+        let v = &mut self.doc.view;
+        v.hide_refs = !v.hide_refs;
+        let on = v.hide_refs;
+        self.view_filter_changed();
+        self.flash(if on { "Reference geometry hidden · Shift+P shows it" } else { "Reference geometry shown" }, ToastKind::Info);
+    }
+
+    fn view_filter_changed(&mut self) {
+        // what was picked or hovered may be out of sight now
+        let keep: Vec<Ref> = self.picks.iter().filter(|r| !self.ref_filtered(r)).cloned().collect();
+        self.picks = keep;
+        if self.hover.as_ref().is_some_and(|r| self.ref_filtered(r)) {
+            self.hover = None;
+        }
+        self.scene_dirty = true;
+        // saved with the document (no rebuild)
+        self.session.poke = true;
+    }
+
+    /// A pick on a sketch, plane, helix or origin plane the view filter now leaves out.
+    fn ref_filtered(&self, r: &Ref) -> bool {
+        let feat = match r {
+            Ref::OriginPlane { .. } => return self.default_filtered(),
+            Ref::FeaturePlane { feature } | Ref::Curve { feature } => *feature,
+            Ref::Region { sketch, .. } => *sketch,
+            Ref::SketchCurve { sketch, .. } | Ref::SketchPoint { sketch, .. } => *sketch,
+            _ => return false,
+        };
+        self.doc.feature(feat).is_some_and(|f| self.feature_filtered(f))
     }
 
     /// Out of sight in the viewport: hidden, or left out of the isolated parts.
@@ -4215,3 +4312,57 @@ pub fn feature_icon(f: &Feature) -> &'static str {
 
 #[allow(dead_code)]
 fn unused(_: HashSet<u8>) {}
+
+#[cfg(test)]
+mod view_filter_tests {
+    use super::*;
+    use crate::doc::ViewFilter;
+
+    fn op(kind: &str) -> Op {
+        if kind == "sketch" {
+            let plane = Ref::OriginPlane { plane: OriginPlane::Top };
+            return Op::Sketch { plane, sketch: Default::default(), frame: OriginPlane::Top.frame() };
+        }
+        Op::new_default(kind).unwrap()
+    }
+
+    #[test]
+    fn hides_only_its_kinds() {
+        let sk = ViewFilter { hide_sketches: true, hide_refs: false };
+        assert!(sk.hides(&op("sketch")));
+        assert!(!sk.hides(&op("plane")) && !sk.hides(&op("helix")) && !sk.hides(&op("extrude")));
+        let refs = ViewFilter { hide_sketches: false, hide_refs: true };
+        assert!(refs.hides(&op("plane")) && refs.hides(&op("helix")));
+        assert!(!refs.hides(&op("sketch")) && !refs.hides(&op("extrude")));
+        assert!(!ViewFilter::default().hides(&op("sketch")));
+    }
+
+    #[test]
+    fn edited_sketch_and_picking_still_show() {
+        let v = ViewFilter { hide_sketches: true, hide_refs: true };
+        let sketch = op("sketch");
+        assert!(filtered_out(v, &sketch, false, false, false));
+        // the sketch being edited, and everything while a dialog or a new sketch wants picks
+        assert!(!filtered_out(v, &sketch, false, true, false));
+        assert!(!filtered_out(v, &op("plane"), false, false, true));
+        // isolating leaves sketches and planes out with or without the filter
+        assert!(filtered_out(ViewFilter::default(), &sketch, true, false, false));
+        assert!(!filtered_out(ViewFilter::default(), &sketch, false, false, false));
+    }
+
+    #[test]
+    fn saved_only_when_on_and_not_part_of_the_build() {
+        let mut d = Document::default();
+        let plain = serde_json::to_string(&d).unwrap();
+        assert!(!plain.contains("\"view\""), "documents without the filter stay as they were");
+        let key = crate::build_cache::key(&d, String::new);
+        d.view.hide_sketches = true;
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains("\"view\":{\"hide_sketches\":true}"), "{json}");
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.view, d.view);
+        let old: Document = serde_json::from_str(&plain).unwrap();
+        assert!(old.view.is_default());
+        assert_eq!(crate::build_cache::key(&d, String::new), key, "hiding sketches needs no rebuild");
+    }
+}

@@ -768,6 +768,36 @@ pub struct Document {
     /// Notes pinned to the model (see `Note`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
+    /// What the viewport leaves out of this Part Studio, over each feature's own Hide/Show.
+    #[serde(default, skip_serializing_if = "ViewFilter::is_default")]
+    pub view: ViewFilter,
+}
+
+/// Hide all sketches (Shift+K) or all reference geometry (Shift+P) in a Part Studio's viewport.
+/// A view setting: each feature keeps its own Hide/Show, so turning it off again shows exactly
+/// what showed before. It doesn't change the geometry or the build.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewFilter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_sketches: bool,
+    /// The origin, the origin planes, plane features and helices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_refs: bool,
+}
+
+impl ViewFilter {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the filter leaves out a feature of this kind (sketches, or planes and helices).
+    pub fn hides(&self, op: &Op) -> bool {
+        match op {
+            Op::Sketch { .. } => self.hide_sketches,
+            Op::Plane { .. } | Op::Helix { .. } => self.hide_refs,
+            _ => false,
+        }
+    }
 }
 
 /// A note the user pinned to a spot on the model, for themselves and for Claude.
@@ -856,6 +886,7 @@ impl Default for Document {
             decals: vec![],
             hidden_defaults: vec![],
             notes: vec![],
+            view: ViewFilter::default(),
         }
     }
 }
