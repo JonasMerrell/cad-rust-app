@@ -102,3 +102,18 @@ chat. `GET /api/ping` says `"files": true` when the service can do this.
 The APK is signed with `android/app/sideload.keystore`, a deliberately public
 key whose only job is to keep the signature the same between builds so
 updates install over each other.
+
+## rcad serve (the project server, being built)
+
+`rcad serve` is the project server taking over the document routes from
+`rcad_projects.py`, so that netdash becomes the home of all rCAD projects and
+agents and the editor can work on one project at once. It serves the same
+`/api/ping`, `/api/projects` and `/api/doc/<id>/content|files` routes, with the
+same document ids and the same token (`~/.config/rcad-capture/token`), so
+desktop rCAD and agents paired with the receiver work with it unchanged. It
+also lists project folders (`"projects"` in `/api/projects`) and makes
+documents in them (`POST /api/project/<id>/documents {"name"}`).
+
+    rcad serve --port 8766 [--projects DIR]… [--token-file FILE] [--no-git-sync]
+
+It isn't installed as a service yet; the receiver still serves the phone app.
