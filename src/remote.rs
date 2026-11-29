@@ -172,6 +172,45 @@ fn percent_encode(s: &str) -> String {
 
 // ---------------------------------------------------------------- the client
 
+/// What `/api/projects` gives. The receiver lists only the documents; `rcad serve` also lists the
+/// projects (with their other files) and the folders they are kept in.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Listing {
+    #[serde(default)]
+    pub documents: Vec<RemoteDoc>,
+    #[serde(default)]
+    pub projects: Vec<RemoteProject>,
+    #[serde(default)]
+    pub folders: Vec<RemoteFolder>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RemoteProject {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub git: bool,
+    #[serde(default)]
+    pub files: Vec<ProjectFile>,
+}
+
+/// A project's file that isn't a document (a drawing, an export, a render…).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProjectFile {
+    pub path: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RemoteFolder {
+    pub path: String,
+}
+
 /// A document on the remote computer, as its list gives it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct RemoteDoc {
@@ -285,8 +324,21 @@ impl Client {
 
     /// Every document in the remote computer's project folders, newest first.
     pub fn documents(&self) -> Result<Vec<RemoteDoc>, String> {
-        let v = self.get_json("/api/projects")?;
-        serde_json::from_value(v.get("documents").cloned().unwrap_or(json!([]))).map_err(|e| e.to_string())
+        Ok(self.listing()?.documents)
+    }
+
+    /// The documents, and (from `rcad serve`) the projects with their other files and the folders.
+    pub fn listing(&self) -> Result<Listing, String> {
+        serde_json::from_value(self.get_json("/api/projects")?).map_err(|e| e.to_string())
+    }
+
+    /// One of a project's other files, by its path in the project.
+    pub fn project_file(&self, project_id: &str, rel: &str) -> Result<Vec<u8>, String> {
+        let path: Vec<String> = rel.split('/').map(percent_encode).collect();
+        let resp = self.req("GET", &format!("/api/project/{project_id}/file/{}", path.join("/"))).call().map_err(http_error)?;
+        let mut bytes = vec![];
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
     }
 
     /// The document's bytes and etag, or None when it is still `if_none_match`.

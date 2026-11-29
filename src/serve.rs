@@ -11,6 +11,7 @@
 //!     GET  /api/projects                      {"roots", "documents": [...], "projects": [...]}
 //!     POST /api/projects                      {"name", "git"?, "folder"?}: a new project with an empty document: {"id", "project"}
 //!     POST /api/project/<pid>/documents       {"name"}: a new empty document in that project: {"id"}
+//!     GET  /api/project/<pid>/file/<path>     one of the project's other files (listed in its "files")
 //!     POST /api/project/<pid>/move            {"folder"}: move the project into a folder ("" for the top): {"project_id", "documents"}
 //!     POST /api/folders                       {"name", "folder"?}: a new folder for projects: {"id", "path"}
 //!     GET  /api/doc/<id>/content              the document, with its sha256 as ETag (If-None-Match: 304)
@@ -44,6 +45,8 @@ const SKIP_DIRS: [&str; 4] = ["target", "node_modules", "__pycache__", "rcad-sca
 /// How deep below a projects folder documents are looked for (folders of projects, then the
 /// project's own folders).
 const MAX_DEPTH: usize = 8;
+/// Most other files listed for one project (a repository's renders and scripts).
+const MAX_FILES: usize = 2000;
 /// Where moved projects' old document paths are remembered, in each projects folder.
 const MOVES_FILE: &str = ".rcad-moves.json";
 /// Biggest upload: a document carries its imported STEP and mesh files inside it.
@@ -486,6 +489,10 @@ impl Server {
                 None => err(404, "no such document"),
             },
             ["api", "doc", id, "files"] => self.side_files(id),
+            ["api", "project", pid, "file", rest @ ..] if !rest.is_empty() => match self.project_file(pid, &rest.join("/")) {
+                Some(f) => self.send_tagged(rq, f),
+                None => err(404, "no such file"),
+            },
             ["api", "doc", id, "files", dir, name] => match self.resolve(id).and_then(|d| self.side_file(&d, dir, name)) {
                 Some(f) if f.is_file() => self.send_tagged(rq, f),
                 _ => err(404, "no such file"),
@@ -624,6 +631,46 @@ impl Server {
             return None;
         }
         (!p.ancestors().skip(1).take_while(|a| *a != root).any(is_project_dir)).then_some((i, p))
+    }
+
+    /// A file in a project (not hidden, nor in a hidden or skipped folder), by its path in it.
+    fn project_file(&self, pid: &str, rel: &str) -> Option<PathBuf> {
+        let (_, dir) = self.resolve_project(pid)?;
+        if rel.split('/').any(|c| c.is_empty() || c.starts_with('.') || SKIP_DIRS.contains(&c)) {
+            return None;
+        }
+        let p = std::fs::canonicalize(dir.join(rel)).ok()?;
+        (p.starts_with(&dir) && p.is_file()).then_some(p)
+    }
+
+    /// A project's files other than its documents: (path in it, size, modified).
+    fn other_files(dir: &Path) -> Vec<Value> {
+        fn walk(dir: &Path, top: &Path, depth: usize, out: &mut Vec<Value>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                if out.len() >= MAX_FILES {
+                    return;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = e.file_type() else { continue };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if depth < MAX_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
+                        walk(&e.path(), top, depth + 1, out);
+                    }
+                } else if ft.is_file() && !(name.ends_with(".json") && is_doc(&e.path())) {
+                    let m = e.metadata().ok();
+                    out.push(json!({"path": rel_of(top, &e.path()), "size": m.as_ref().map_or(0, |m| m.len()), "modified": m.as_ref().map_or(0, mtime_secs)}));
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(dir, dir, 0, &mut out);
+        out
     }
 
     /// The folders of projects and the projects in the projects folders: (root, path below it).
@@ -797,6 +844,7 @@ impl Server {
                 "remote": if git { Server::repo_of(&dir) } else { None },
                 "modified": modified,
                 "documents": own.iter().map(|d| d["id"].clone()).collect::<Vec<_>>(),
+                "files": Server::other_files(&dir),
             }));
         }
         listed.sort_by_key(|p| std::cmp::Reverse(p["modified"].as_u64().unwrap_or(0)));
@@ -1240,6 +1288,18 @@ mod tests {
         let collet = docs.iter().find(|d| d.name == "collet").unwrap();
         assert_eq!((collet.project.as_str(), collet.folder.as_str()), ("Spindle", "CNC/Fixtures"));
         assert_eq!(crate::remote::find(&docs, "CNC/Fixtures/Spindle/collet.json").map(|d| d.id.as_str()), Some(collet.id.as_str()));
+        // a project's other files are listed and can be fetched, but not hidden ones or outside it
+        std::fs::write(r.dir.join("projects/bracket/bracket.pdf"), b"%PDF").unwrap();
+        std::fs::create_dir_all(r.dir.join("projects/bracket/.git")).unwrap();
+        std::fs::write(r.dir.join("projects/bracket/.git/config"), b"x").unwrap();
+        let br = list()["projects"].as_array().unwrap().iter().find(|p| p["name"] == "bracket").unwrap().clone();
+        let files: Vec<&str> = br["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(files, ["bracket.pdf", "notes.json"]);
+        let bid = br["id"].as_str().unwrap().to_string();
+        assert_eq!(c.project_file(&bid, "bracket.pdf").unwrap(), b"%PDF");
+        assert!(c.project_file(&bid, ".git/config").is_err());
+        assert!(c.project_file(&bid, "../bracket/bracket.pdf").is_err());
+        std::fs::remove_dir_all(r.dir.join("projects/bracket/.git")).unwrap();
         // a moved project's documents keep answering to their old ids, so open copies still save
         let old = make_id(0, "bracket/bracket.json");
         let (_, tag) = c.content(&old, None).unwrap().unwrap();
