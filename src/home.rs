@@ -24,8 +24,17 @@ pub struct Recent {
     pub used: u64,
 }
 
+/// The start screen's tabs: this computer's recent documents, or the paired computer's files.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Recent,
+    Server,
+}
+
 pub struct HomeUi {
     pub open: bool,
+    pub tab: Tab,
     pub recents: Vec<Recent>,
     pub filter: String,
     /// A document whose thumbnail should be taken once the model is on screen, and since when.
@@ -40,7 +49,7 @@ pub struct HomeUi {
 
 impl Default for HomeUi {
     fn default() -> Self {
-        HomeUi { open: false, recents: load(), filter: String::new(), thumb_for: None, thumb_waiting: false, ready_since: None, textures: HashMap::new() }
+        HomeUi { open: false, tab: Tab::Recent, recents: load(), filter: String::new(), thumb_for: None, thumb_waiting: false, ready_since: None, textures: HashMap::new() }
     }
 }
 
@@ -113,6 +122,12 @@ pub fn hide_hover(app: &App) -> bool {
 pub fn show_home(app: &mut App) {
     app.home.open = true;
     app.home.filter.clear();
+}
+
+/// The start screen on one of its tabs.
+pub fn show_tab(app: &mut App, tab: Tab) {
+    app.home.open = true;
+    app.home.tab = tab;
 }
 
 /// Take the pending thumbnail once the model has been rebuilt and framed. Runs every frame.
@@ -308,10 +323,6 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                             if action_button(ui, "folder", "Open…", false).on_hover_text("Ctrl+O").clicked() {
                                 action = Some(Action::Open);
                             }
-                            let remote = crate::remote_ui::paired_name(app).map(|h| format!("Open from {h}…")).unwrap_or_else(|| "Open from another computer…".into());
-                            if action_button(ui, "desktop", &remote, false).on_hover_text("Open a document kept on another computer on this network (netdash's rCAD receiver); saves go back to it").clicked() {
-                                action = Some(Action::OpenRemote);
-                            }
                             if action_button(ui, "branch", "Open from GitHub…", false).on_hover_text("Open a project pushed to GitHub, from this or another computer").clicked() {
                                 action = Some(Action::OpenGithub);
                             }
@@ -327,8 +338,46 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         });
                     });
                     ui.add_space(18.0);
+                    // the tabs: this computer's recent documents, the paired computer's files
+                    let server = crate::remote_ui::paired_name(app).unwrap_or_else(|| "Another computer".into());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("RECENT").family(theme::medium()).size(10.5).color(theme::muted()));
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        for (tab, icon, label, tip) in [
+                            (Tab::Recent, "history", "Recent".to_string(), "Documents opened or saved on this computer".to_string()),
+                            (Tab::Server, "desktop", server.clone(), format!("Every project kept on {server}; saves go back to it")),
+                        ] {
+                            let on = app.home.tab == tab;
+                            let colour = if on { theme::text() } else { theme::muted() };
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add(icons::image(icon, 15.0).tint(if on { theme::accent() } else { colour }));
+                                    ui.add(egui::Label::new(RichText::new(label).family(theme::medium()).size(13.5).color(colour)).selectable(false));
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip);
+                            if on {
+                                let y = r.rect.bottom() + 4.0;
+                                ui.painter().line_segment([egui::pos2(r.rect.left(), y), egui::pos2(r.rect.right(), y)], Stroke::new(2.0, theme::accent()));
+                            }
+                            if r.clicked() && !on {
+                                if tab == Tab::Server {
+                                    action = Some(Action::OpenRemote);
+                                } else {
+                                    app.home.tab = tab;
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(14.0);
+                    if app.home.tab == Tab::Server {
+                        crate::remote_ui::page(app, ui);
+                        ui.add_space(24.0);
+                        return;
+                    }
+                    ui.horizontal(|ui| {
                         if !app.home.recents.is_empty() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 theme::field_style(ui);

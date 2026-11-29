@@ -69,9 +69,12 @@ the program), which Claude Code picks up when it runs in that folder; it starts
 ## Documents on another computer
 
 The editor can pair with the rCAD receiver on another computer on the network
-(netdash's `rcad-capture-receiver`, the service the phone app uses): *File →
-Open from another computer…* takes its pairing link, or its address and
-token, and keeps them in `~/.config/cad-rust-app/remote.json`. A document opened
+(netdash's `rcad-capture-receiver`, the service the phone app uses): the start
+screen's tab for that computer (also *File → Open from another computer…*) takes
+its pairing link, or its address and token, and keeps them in
+`~/.config/cad-rust-app/remote.json`; it then shows that computer's files as a tree
+of folders, projects, documents and their other files (drawings, exports), which
+can be saved here. A document opened
 from there is downloaded with its chats into a working copy in the user cache
 (`<cache>/cad-rust-app/remote/<host>/…`), and every save sends it back. A save
 made against a copy that changed over there since (a phone chat, another

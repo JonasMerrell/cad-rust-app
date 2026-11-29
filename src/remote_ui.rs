@@ -1,8 +1,9 @@
-//! The "Open from another computer" window (pairing with netdash's rCAD receiver, its list of
-//! documents), saving an open remote document back after each save, the warning when the other
+//! The start screen's tab of the paired computer's projects (pairing with netdash's rCAD server,
+//! then a file tree of its folders, projects, documents and other files), saving an open remote document back after each save, the warning when the other
 //! computer's copy changes underneath, and the reload / keep mine / save as copy prompt when a save
 //! meets such a change. The network work is in `remote.rs` and runs on threads.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -11,7 +12,7 @@ use egui::{Align, Frame, Layout, Margin, RichText};
 
 use crate::app::{App, ToastKind};
 use crate::icons;
-use crate::remote::{self, Client, Opened, Pushed, RemoteDoc, SaveError, Server};
+use crate::remote::{self, Client, Listing, Opened, ProjectFile, Pushed, RemoteDoc, SaveError, Server};
 use crate::theme;
 
 /// How often an open remote document is checked for changes made over there.
@@ -29,17 +30,18 @@ struct Conflict {
 
 #[derive(Default)]
 pub struct RemoteUi {
-    /// The window.
-    pub open: bool,
     server: Option<Server>,
     loaded: bool,
     link_text: String,
     addr: String,
     token: String,
-    pairing: Rx<Result<(Server, Vec<RemoteDoc>), String>>,
+    pairing: Rx<Result<(Server, Listing), String>>,
     pair_error: Option<String>,
-    docs: Option<Result<Vec<RemoteDoc>, String>>,
-    docs_rx: Rx<Result<Vec<RemoteDoc>, String>>,
+    /// The paired computer's files (the last list stays shown while a new one is fetched).
+    list: Option<Result<Listing, String>>,
+    list_rx: Rx<Result<Listing, String>>,
+    /// A project file being fetched ("<project id>/<path>") and where it went.
+    downloading: Option<(String, Receiver<Result<PathBuf, String>>)>,
     filter: String,
     opening: Option<(String, Receiver<Result<Opened, String>>)>,
     /// The open document, when it is a working copy of a remote one.
@@ -74,11 +76,12 @@ pub fn paired_name(app: &mut App) -> Option<String> {
     app.remote.server.as_ref().map(|s| s.label())
 }
 
+/// Show the paired computer's files (the start screen's tab of them), fetched afresh.
 pub fn open_window(app: &mut App) {
     ensure_loaded(app);
-    app.remote.open = true;
+    crate::home::show_tab(app, crate::home::Tab::Server);
     app.remote.pair_error = None;
-    if app.remote.server.is_some() && app.remote.docs_rx.is_none() {
+    if app.remote.server.is_some() && app.remote.list_rx.is_none() {
         load_docs(app);
     }
 }
@@ -104,7 +107,7 @@ fn with_client<T: Send + 'static>(app: &App, f: impl FnOnce(&Client) -> T + Send
 }
 
 fn load_docs(app: &mut App) {
-    app.remote.docs_rx = with_client(app, |c| c.documents(), Err);
+    app.remote.list_rx = with_client(app, |c| c.listing(), Err);
 }
 
 /// A document was opened: follow it when it is a working copy of a remote one.
@@ -153,9 +156,6 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
     }
     poll_results(app);
     poll_remote(app, ctx);
-    if app.remote.open {
-        window(app, ctx);
-    }
     if app.remote.conflict.is_some() {
         conflict_window(app, ctx);
     } else if app.remote.changed.is_some() && app.remote.changed != app.remote.dismissed && app.remote.saving.is_none() {
@@ -172,12 +172,12 @@ fn poll_results(app: &mut App) {
         if let Ok(res) = rx.try_recv() {
             app.remote.pairing = None;
             match res {
-                Ok((s, docs)) => {
+                Ok((s, list)) => {
                     if let Err(e) = remote::save_server(Some(&s)) {
                         app.flash(format!("Paired, but couldn't remember it: {e}"), ToastKind::Error);
                     }
                     app.remote.server = Some(s);
-                    app.remote.docs = Some(Ok(docs));
+                    app.remote.list = Some(Ok(list));
                     app.remote.token.clear();
                     app.remote.link_text.clear();
                 }
@@ -185,10 +185,19 @@ fn poll_results(app: &mut App) {
             }
         }
     }
-    if let Some(rx) = &app.remote.docs_rx {
+    if let Some(rx) = &app.remote.list_rx {
         if let Ok(res) = rx.try_recv() {
-            app.remote.docs_rx = None;
-            app.remote.docs = Some(res);
+            app.remote.list_rx = None;
+            app.remote.list = Some(res);
+        }
+    }
+    if let Some((_, rx)) = &app.remote.downloading {
+        if let Ok(res) = rx.try_recv() {
+            app.remote.downloading = None;
+            match res {
+                Ok(to) => app.flash_info(format!("Saved a copy to {}", to.display()), Some(Duration::from_secs(4))),
+                Err(e) => app.flash(format!("Could not fetch it: {e}"), ToastKind::Error),
+            }
         }
     }
     if let Some((_, rx)) = &app.remote.opening {
@@ -196,7 +205,6 @@ fn poll_results(app: &mut App) {
             app.remote.opening = None;
             match res {
                 Ok(o) => {
-                    app.remote.open = false;
                     let host = host_name(app);
                     app.guard(crate::session::Pending::OpenPath(o.local.clone()));
                     if o.kept_local {
@@ -294,157 +302,326 @@ fn ago(secs: u64) -> String {
     crate::home::when(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-fn window(app: &mut App, ctx: &egui::Context) {
-    let mut open = true;
+/// A folder of the remote computer's projects folder: its folders and projects, and the documents
+/// and other files directly in it.
+#[derive(Default)]
+struct Dir {
+    dirs: BTreeMap<String, Dir>,
+    docs: Vec<RemoteDoc>,
+    /// (project id, path in the project, the file)
+    files: Vec<(String, String, ProjectFile)>,
+    /// This folder is a project: its id (None from a receiver that doesn't list projects) and git.
+    project: Option<(Option<String>, bool)>,
+}
+
+impl Dir {
+    fn at(&mut self, path: &str) -> &mut Dir {
+        path.split('/').filter(|p| !p.is_empty()).fold(self, |d, p| d.dirs.entry(p.to_string()).or_default())
+    }
+
+    fn count(&self) -> usize {
+        self.docs.len() + self.files.len() + self.dirs.values().map(Dir::count).sum::<usize>()
+    }
+}
+
+/// The file tree of a listing: folders, projects, then documents and other files.
+fn tree(l: &Listing) -> Dir {
+    let mut top = Dir::default();
+    for f in &l.folders {
+        top.at(&f.path);
+    }
+    for p in &l.projects {
+        let path = if p.folder.is_empty() { p.name.clone() } else { format!("{}/{}", p.folder, p.name) };
+        let d = top.at(&path);
+        d.project = Some((Some(p.id.clone()), p.git));
+        for f in &p.files {
+            let (dir, _) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+            d.at(dir).files.push((p.id.clone(), f.path.clone(), f.clone()));
+        }
+    }
+    for doc in &l.documents {
+        let Some(rel) = remote::id_path(&doc.id) else { continue };
+        let parts: Vec<String> = rel.iter().skip(1).map(|c| c.to_string_lossy().into_owned()).collect();
+        let dir = parts[..parts.len().saturating_sub(1)].join("/");
+        let d = top.at(&dir);
+        // from the receiver, which lists no projects: a folder holding documents is one
+        if d.project.is_none() && !dir.is_empty() {
+            d.project = Some((None, doc.git));
+        }
+        d.docs.push(doc.clone());
+    }
+    top
+}
+
+/// What a click in the page asked for.
+#[derive(Default)]
+struct Picked {
+    open: Option<RemoteDoc>,
+    /// (project id, path in it, file name)
+    download: Option<(String, String, String)>,
+}
+
+/// The start screen's tab of the paired computer's projects: pairing first, then the file tree.
+pub fn page(app: &mut App, ui: &mut egui::Ui) {
+    ensure_loaded(app);
+    if app.remote.server.is_some() && app.remote.list.is_none() && app.remote.list_rx.is_none() {
+        load_docs(app);
+    }
     let mut pair: Option<Server> = None;
     let mut unpair = false;
     let mut reload = false;
-    let mut pick: Option<RemoteDoc> = None;
-    let title = match &app.remote.server {
-        Some(s) => format!("Open from {}", s.label()),
-        None => "Open from another computer".into(),
-    };
-    egui::Window::new(title)
-        .id(egui::Id::new("remote-docs"))
-        .open(&mut open)
-        .default_size([500.0, 520.0])
-        .default_pos(ctx.content_rect().center() - egui::vec2(250.0, 260.0))
-        .collapsible(false)
-        .resizable(true)
-        .show(ctx, |ui| {
-            let r = &mut app.remote;
-            match r.server.clone() {
-                None => {
-                    muted(ui, "Pair with the computer that keeps your rCAD projects (netdash's rCAD receiver, the one the phone app uses). Documents open in a copy here and every save goes back to it.");
-                    ui.add_space(6.0);
-                    theme::field_style(ui);
-                    ui.label("Pairing link");
-                    ui.add(egui::TextEdit::singleline(&mut r.link_text).hint_text("rcad://pair?url=…&token=…  or  http://…:8765/pair?t=…").desired_width(f32::INFINITY));
-                    muted(ui, "On that computer: python3 capture/receiver/rcad_capture_receiver.py pair-url");
-                    ui.add_space(6.0);
-                    ui.label("Or its address and token");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut r.addr).hint_text("192.168.0.247").desired_width(170.0));
-                        ui.add(egui::TextEdit::singleline(&mut r.token).hint_text("token (~/.config/rcad-capture/token)").password(true).desired_width(f32::INFINITY));
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let busy = r.pairing.is_some();
-                        if ui.add_enabled(!busy, egui::Button::new("Connect")).clicked() {
-                            let parsed = if !r.link_text.trim().is_empty() {
-                                remote::parse_pair(&r.link_text)
-                            } else if !r.addr.trim().is_empty() && !r.token.trim().is_empty() {
-                                Ok((vec![remote::normalize_url(&r.addr)], r.token.trim().to_string()))
-                            } else {
-                                Err("paste the pairing link, or give the address and token".into())
-                            };
-                            match parsed {
-                                Ok((urls, token)) => pair = Some(Server { urls, token, host: String::new() }),
-                                Err(e) => r.pair_error = Some(e),
+    let mut picked = Picked::default();
+    let r = &mut app.remote;
+    match r.server.clone() {
+        None => {
+            Frame::new().fill(theme::panel()).stroke(egui::Stroke::new(1.0, theme::border())).corner_radius(10).inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(RichText::new("Pair with the computer that keeps your projects").family(theme::medium()).size(15.0).color(theme::text()));
+                muted(ui, "netdash's rCAD server, the one the phone app uses. Documents open in a copy here and every save goes back to it.");
+                ui.add_space(8.0);
+                theme::field_style(ui);
+                ui.label("Pairing link");
+                ui.add(egui::TextEdit::singleline(&mut r.link_text).hint_text("rcad://pair?url=…&token=…  or  http://…:8765/pair?t=…").desired_width(f32::INFINITY));
+                muted(ui, "On that computer: python3 capture/receiver/rcad_capture_receiver.py pair-url");
+                ui.add_space(6.0);
+                ui.label("Or its address and token");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut r.addr).hint_text("192.168.0.247").desired_width(170.0));
+                    ui.add(egui::TextEdit::singleline(&mut r.token).hint_text("token (~/.config/rcad-capture/token)").password(true).desired_width(f32::INFINITY));
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let busy = r.pairing.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new("Connect")).clicked() {
+                        let parsed = if !r.link_text.trim().is_empty() {
+                            remote::parse_pair(&r.link_text)
+                        } else if !r.addr.trim().is_empty() && !r.token.trim().is_empty() {
+                            Ok((vec![remote::normalize_url(&r.addr)], r.token.trim().to_string()))
+                        } else {
+                            Err("paste the pairing link, or give the address and token".into())
+                        };
+                        match parsed {
+                            Ok((urls, token)) => pair = Some(Server { urls, token, host: String::new() }),
+                            Err(e) => r.pair_error = Some(e),
+                        }
+                    }
+                    if busy {
+                        ui.spinner();
+                        muted(ui, "Connecting…");
+                    }
+                });
+                if let Some(e) = &r.pair_error {
+                    ui.label(RichText::new(e).color(theme::error()).size(11.5));
+                }
+            });
+        }
+        Some(s) => {
+            ui.horizontal(|ui| {
+                theme::field_style(ui);
+                ui.add(icons::image("search", 14.0).tint(theme::muted()));
+                ui.add(egui::TextEdit::singleline(&mut r.filter).hint_text(format!("Search {}'s files", s.label())).desired_width(240.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Unpair").on_hover_text(format!("Forget {} and its token", s.urls.join(", "))).clicked() {
+                        unpair = true;
+                    }
+                    if ui.add_enabled(r.list_rx.is_none(), egui::Button::new("Refresh")).clicked() {
+                        reload = true;
+                    }
+                    if r.list_rx.is_some() && r.list.is_some() {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            Frame::new().fill(theme::panel()).stroke(egui::Stroke::new(1.0, theme::border())).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match &r.list {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            muted(ui, format!("Asking {}…", s.label()));
+                        });
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("Couldn't list the files: {e}")).color(theme::error()));
+                    }
+                    Some(Ok(list)) => {
+                        let f = r.filter.trim().to_lowercase();
+                        let state = RowState { opening: r.opening.as_ref().map(|(id, _)| id.clone()), downloading: r.downloading.as_ref().map(|(k, _)| k.clone()) };
+                        if f.is_empty() {
+                            let top = tree(list);
+                            if top.dirs.is_empty() && top.docs.is_empty() {
+                                muted(ui, "No projects there yet.");
+                            }
+                            show_dir(ui, &top, "", &state, &mut picked);
+                        } else {
+                            // a search: every matching document and file, with where it is
+                            let mut any = false;
+                            for d in list.documents.iter().filter(|d| d.path.to_lowercase().contains(&f)) {
+                                doc_row(ui, d, true, &state, &mut picked);
+                                any = true;
+                            }
+                            for p in &list.projects {
+                                for file in p.files.iter().filter(|x| format!("{}/{}/{}", p.folder, p.name, x.path).to_lowercase().contains(&f)) {
+                                    let place = [p.folder.as_str(), p.name.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" / ");
+                                    file_row(ui, &p.id, &file.path, file, Some(&place), &state, &mut picked);
+                                    any = true;
+                                }
+                            }
+                            if !any {
+                                muted(ui, "Nothing there matches the search.");
                             }
                         }
-                        if busy {
-                            ui.spinner();
-                            muted(ui, "Connecting…");
-                        }
-                    });
-                    if let Some(e) = &r.pair_error {
-                        ui.label(RichText::new(e).color(theme::error()).size(11.5));
                     }
                 }
-                Some(s) => {
-                    ui.horizontal(|ui| {
-                        theme::field_style(ui);
-                        ui.add(icons::image("search", 14.0).tint(theme::muted()));
-                        ui.add(egui::TextEdit::singleline(&mut r.filter).hint_text(format!("Search {}'s documents", s.label())).desired_width(240.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Unpair").on_hover_text(format!("Forget {} and its token", s.urls.join(", "))).clicked() {
-                                unpair = true;
-                            }
-                            if ui.add_enabled(r.docs_rx.is_none(), egui::Button::new("Refresh")).clicked() {
-                                reload = true;
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    let busy = r.opening.is_some();
-                    egui::ScrollArea::vertical().id_salt("remote-docs-list").auto_shrink([false, false]).max_height(400.0).show(ui, |ui| match &r.docs {
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                muted(ui, format!("Asking {}…", s.label()));
-                            });
-                        }
-                        Some(Err(e)) => {
-                            ui.label(RichText::new(format!("Couldn't list the documents: {e}")).color(theme::error()));
-                        }
-                        Some(Ok(list)) => {
-                            let f = r.filter.to_lowercase();
-                            let shown: Vec<&RemoteDoc> = list.iter().filter(|d| f.is_empty() || d.path.to_lowercase().contains(&f)).collect();
-                            if shown.is_empty() {
-                                muted(ui, if list.is_empty() { "No documents in its project folders yet." } else { "No document matches the search." });
-                            }
-                            for d in shown {
-                                Frame::new().inner_margin(Margin::symmetric(4, 4)).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(&d.name).strong());
-                                                if d.project != d.name && !d.project.is_empty() {
-                                                    ui.label(RichText::new(format!("in {}", d.project)).color(theme::muted()));
-                                                }
-                                                if d.git {
-                                                    ui.label(RichText::new("git").size(10.5).color(theme::accent()));
-                                                }
-                                                if d.busy {
-                                                    ui.label(RichText::new("Claude is working on it").size(10.5).color(theme::muted()));
-                                                }
-                                            });
-                                            muted(ui, format!("{} · {}", ago(d.modified), size(d.size)));
-                                        });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if r.opening.as_ref().is_some_and(|(id, _)| *id == d.id) {
-                                                ui.spinner();
-                                            } else if ui.add_enabled(!busy, egui::Button::new("Open")).on_hover_text(&d.path).clicked() {
-                                                pick = Some(d.clone());
-                                            }
-                                        });
-                                    });
-                                });
-                                ui.separator();
-                            }
-                        }
-                    });
-                    muted(ui, format!("Working copies are kept in {}", remote::working_dir(&s.label()).map(|d| d.display().to_string()).unwrap_or_default()));
-                }
-            }
-        });
-    if !open {
-        app.remote.open = false;
+            });
+            ui.add_space(6.0);
+            muted(ui, format!("Documents open in a working copy in {}; every save goes back to {}.", remote::working_dir(&s.label()).map(|d| d.display().to_string()).unwrap_or_default(), s.label()));
+        }
     }
+    let ctx = ui.ctx().clone();
     if let Some(s) = pair {
         app.remote.pair_error = None;
-        app.remote.pairing = Some(spawn(Some(ctx), move || {
+        app.remote.pairing = Some(spawn(Some(&ctx), move || {
             let c = Client::connect(&s)?;
-            let docs = c.documents()?;
+            let list = c.listing()?;
             // the address that answered first, then the others
             let mut urls = vec![c.base.clone()];
             urls.extend(s.urls.iter().filter(|u| **u != c.base).cloned());
-            Ok((Server { urls, token: s.token, host: c.host.clone() }, docs))
+            Ok((Server { urls, token: s.token, host: c.host.clone() }, list))
         }));
     }
     if unpair {
         let _ = remote::save_server(None);
         let r = &mut app.remote;
         r.server = None;
-        r.docs = None;
+        r.list = None;
     }
     if reload {
-        app.remote.docs = None;
         load_docs(app);
     }
-    if let Some(d) = pick {
+    if let Some(d) = picked.open {
         open_doc(app, d);
+    }
+    if let Some((pid, rel, name)) = picked.download {
+        download(app, pid, rel, name);
+    }
+}
+
+/// What rows show as under way.
+struct RowState {
+    opening: Option<String>,
+    downloading: Option<String>,
+}
+
+fn show_dir(ui: &mut egui::Ui, dir: &Dir, path: &str, st: &RowState, picked: &mut Picked) {
+    // folders first, then projects, each by name whatever the case
+    let mut dirs: Vec<(&String, &Dir)> = dir.dirs.iter().collect();
+    dirs.sort_by_key(|(name, d)| (d.project.is_some(), name.to_lowercase()));
+    let mut docs: Vec<&RemoteDoc> = dir.docs.iter().collect();
+    docs.sort_by_key(|d| d.name.to_lowercase());
+    let mut files: Vec<&(String, String, ProjectFile)> = dir.files.iter().collect();
+    files.sort_by_key(|(_, rel, _)| rel.to_lowercase());
+    for (name, d) in dirs {
+        let here = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+        let id = ui.make_persistent_id(("remote-tree", &here));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            .show_header(ui, |ui| {
+                let icon = if d.project.is_some() { "project" } else { "folder" };
+                ui.add(icons::image(icon, 15.0).tint(if d.project.is_some() { theme::accent() } else { theme::muted() }));
+                ui.label(RichText::new(name).strong());
+                if d.project.as_ref().is_some_and(|(_, git)| *git) {
+                    ui.label(RichText::new("git").size(10.5).color(theme::accent()));
+                }
+                let n = d.count();
+                muted(ui, if d.project.is_some() { format!("{n} file{}", if n == 1 { "" } else { "s" }) } else { format!("{} item{}", d.dirs.len() + d.docs.len(), if d.dirs.len() + d.docs.len() == 1 { "" } else { "s" }) });
+                // a project's own document (named after it) opens from its row
+                if let Some(main) = d.project.as_ref().and(d.docs.iter().find(|x| x.name == *name)) {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| open_button(ui, main, st, picked));
+                }
+            })
+            .body(|ui| show_dir(ui, d, &here, st, picked));
+    }
+    for d in docs {
+        doc_row(ui, d, false, st, picked);
+    }
+    for (pid, rel, f) in files {
+        file_row(ui, pid, rel, f, None, st, picked);
+    }
+}
+
+fn open_button(ui: &mut egui::Ui, d: &RemoteDoc, st: &RowState, picked: &mut Picked) {
+    if st.opening.as_deref() == Some(d.id.as_str()) {
+        ui.spinner();
+    } else if ui.add_enabled(st.opening.is_none(), egui::Button::new("Open")).on_hover_text(&d.path).clicked() {
+        picked.open = Some(d.clone());
+    }
+}
+
+/// A document: its name (and where it is, in a search), when it changed, and Open.
+fn doc_row(ui: &mut egui::Ui, d: &RemoteDoc, with_place: bool, st: &RowState, picked: &mut Picked) {
+    ui.horizontal(|ui| {
+        ui.add(icons::image("partStudio", 15.0).tint(theme::text()));
+        let name = ui.add(egui::Label::new(RichText::new(&d.name).color(theme::text())).sense(egui::Sense::click()));
+        if name.on_hover_text("Double-click to open").double_clicked() && st.opening.is_none() {
+            picked.open = Some(d.clone());
+        }
+        if with_place {
+            // "in CNC / Spindle": its folders, then its project when not named after it
+            let mut place: Vec<&str> = d.folder.split('/').filter(|s| !s.is_empty()).collect();
+            if d.project != d.name && !d.project.is_empty() {
+                place.push(&d.project);
+            }
+            if !place.is_empty() {
+                muted(ui, format!("in {}", place.join(" / ")));
+            }
+        }
+        if d.busy {
+            ui.label(RichText::new("Claude is working on it").size(10.5).color(theme::muted()));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            open_button(ui, d, st, picked);
+            muted(ui, format!("{} · {}", ago(d.modified), size(d.size)));
+        });
+    });
+}
+
+/// Another file of a project (a drawing, export, render…): its size, and a copy saved here.
+fn file_row(ui: &mut egui::Ui, pid: &str, rel: &str, f: &ProjectFile, place: Option<&str>, st: &RowState, picked: &mut Picked) {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+    ui.horizontal(|ui| {
+        ui.add(icons::image("file", 15.0).tint(theme::muted()));
+        ui.label(RichText::new(&name).color(theme::muted()));
+        if let Some(p) = place.filter(|p| !p.is_empty()) {
+            muted(ui, format!("in {p}"));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let key = format!("{pid}/{rel}");
+            if st.downloading.as_deref() == Some(key.as_str()) {
+                ui.spinner();
+            } else if ui.add_enabled(st.downloading.is_none(), egui::Button::new("Save a copy…")).on_hover_text("Download it to this computer").clicked() {
+                picked.download = Some((pid.to_string(), rel.to_string(), name.clone()));
+            }
+            muted(ui, format!("{} · {}", ago(f.modified), size(f.size)));
+        });
+    });
+}
+
+/// Ask where to keep a copy of a project's file, then fetch it there.
+fn download(app: &mut App, pid: String, rel: String, name: String) {
+    let Some(to) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return };
+    let key = format!("{pid}/{rel}");
+    let rx = with_client(
+        app,
+        move |c| {
+            let bytes = c.project_file(&pid, &rel)?;
+            std::fs::write(&to, bytes).map_err(|e| format!("can't write {}: {e}", to.display()))?;
+            Ok(to)
+        },
+        Err,
+    );
+    if let Some(rx) = rx {
+        app.remote.downloading = Some((key, rx));
     }
 }
 
@@ -457,7 +634,7 @@ fn open_doc(app: &mut App, d: RemoteDoc) {
     let local = remote::id_path(&d.id).and_then(|rel| Some(remote::working_dir(&host)?.join(rel)));
     if local.is_some() && local == app.path {
         // already open: look for changes made over there instead of downloading over it
-        app.remote.open = false;
+        app.home.open = false;
         app.remote.current = local;
         app.remote.polled = None;
         app.remote.dismissed = None;
