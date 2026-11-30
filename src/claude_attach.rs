@@ -153,8 +153,14 @@ pub fn paths_in(text: &str) -> Option<Vec<PathBuf>> {
         .iter()
         .map(|l| {
             let p = match l.strip_prefix("file://") {
-                Some(rest) => PathBuf::from(percent_decode(rest.trim_start_matches("localhost"))),
-                None if l.starts_with('/') => PathBuf::from(l),
+                Some(rest) => {
+                    let d = percent_decode(rest.trim_start_matches("localhost"));
+                    // file:///C:/dir/f on Windows: drop the slash before the drive letter
+                    let b = d.as_bytes();
+                    let d = if cfg!(windows) && b.len() > 2 && b[0] == b'/' && b[2] == b':' { d[1..].to_string() } else { d };
+                    PathBuf::from(d)
+                }
+                None if Path::new(l).is_absolute() => PathBuf::from(l),
                 None => return None,
             };
             p.is_file().then_some(p)
@@ -259,6 +265,10 @@ mod tests {
         std::fs::write(&f, "hi").unwrap();
         let uri = format!("file://{}", f.display().to_string().replace(' ', "%20"));
         assert_eq!(paths_in(&uri), Some(vec![f.clone()]));
+        if cfg!(windows) {
+            let uri = format!("file:///{}", f.display().to_string().replace('\\', "/").replace(' ', "%20"));
+            assert_eq!(paths_in(&uri).map(|v| v[0].canonicalize().unwrap()), Some(f.canonicalize().unwrap()));
+        }
         assert_eq!(paths_in(&format!("{}\n", f.display())), Some(vec![f.clone()]));
         // ordinary text, or a path that isn't there, pastes as text
         assert_eq!(paths_in("make it 5 mm thicker"), None);
