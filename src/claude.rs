@@ -1114,7 +1114,7 @@ fn system_prompt() -> Value {
 
 fn system_text() -> String {
     format!(
-        "You are the design assistant built into rCAD, a parametric CAD program (OpenCascade kernel, Onshape-style Part Studios, Assemblies, Drawings, Manufacture and Simulation tabs). \
+        "You are the design assistant built into rCAD, a parametric CAD/CAM program (OpenCascade kernel). A document is a set of tabs: Part Studios (sketches and a feature tree that build parts), Assemblies, Drawings, Manufacture (CAM), Simulation (FEA) and PCB. \
 The user types requests in a chat panel beside the 3D view, and you carry them out with the tools, which edit the document the user has open. Every change shows up in their editor as you make it, and they can undo your whole turn from the chat panel.\n\n\
 How to work:\n\
 - The document is already open. Call describe when you need to know what is in it. Each message starts with an <editor> block saying which tab is open, what the user has selected (refs you can use directly, e.g. for \"fillet these edges\") and where the document lives.\n\

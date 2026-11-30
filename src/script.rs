@@ -1,5 +1,5 @@
-//! Custom features: small Rhai scripts that build solids, like Onshape's
-//! FeatureScript. A definition lives in the document; each Custom feature
+//! Custom features: small Rhai scripts that build solids, so a feature type
+//! can be added without changing rCAD. A definition lives in the document; each Custom feature
 //! instance supplies parameter values and selections. Scripts run in the kernel
 //! worker, so a bad script can at worst fail its own feature.
 

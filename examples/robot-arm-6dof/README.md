@@ -120,6 +120,15 @@ than a thread cut in the plastic.
 
 ![Turntable FEA after the fixes](fea-turntable.png)
 
+## Machining the base plate
+
+`cam-base-plate.json` machines the 8 mm aluminium base plate from `cut-Base-plate.step`. It faces the
+plate, bores the holes helically with Ø3, Ø6 and Ø8 end mills, cuts the outline with tabs and
+chamfers the edges, with four clamps on the stock margin that the toolpaths lift over. It then runs
+the stock simulation and writes rcnc G-code. Run it in the output folder after `parts.rhai`:
+
+    cd out && rcad run ../examples/robot-arm-6dof/cam-base-plate.json
+
 ## Tool changer
 
 ![Tool changer opened up: arm side (orange) and tool side](tool-changer.png)

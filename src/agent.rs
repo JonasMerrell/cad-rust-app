@@ -1680,7 +1680,7 @@ fn obj(r: &RebuildResult) -> String {
 /// iso_back_right, iso_back_left (and *_below variants); `direction` (from the part towards the
 /// camera) overrides it. `sketches`: all, unused (not consumed by a feature) or none.
 pub fn render_png(doc: &Document, r: &RebuildResult, view: &str, direction: Option<[f64; 3]>, sketches: &str, w: u32, h: u32) -> R<Vec<u8>> {
-    // sketches that some feature uses are hidden by default, as in Onshape
+    // sketches that some feature uses are hidden by default, as in the editor
     let used: std::collections::HashSet<FeatId> = if sketches == "unused" {
         doc.features
             .iter()

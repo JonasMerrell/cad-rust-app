@@ -32,3 +32,10 @@ report how much of each stepper's torque the moves use. To rebuild (Pico SDK 2.x
 
     PICO_SDK_PATH=/path/to/pico-sdk cmake -S examples/robot-arm/controller -B build -G Ninja -DPICO_BOARD=pico
     ninja -C build
+
+`controller/board.json` lays out a two-layer board for that pinout: the Pico, three A4988
+StepSticks with their 100 µF supply capacitors, the home switch and servo headers, the 100k/10k
+divider and the 24 V and 5 V terminals. It autoroutes the board, adds a ground pour, runs the
+design rule check, and writes renders, Gerbers and a 3D board Part Studio:
+
+    mkdir out && cd out && rcad run ../examples/robot-arm/controller/board.json

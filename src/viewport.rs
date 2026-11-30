@@ -942,7 +942,7 @@ pub fn label_box(painter: &egui::Painter, at: Pos2, text: &str, color: Color32) 
     painter.galley(r.min + egui::vec2(6.0, 2.0), g, color);
 }
 
-/// Onshape-style view cube in the top-right corner of the viewport: click a face
+/// The view cube in the top-right corner of the viewport: click a face
 /// for that standard view, the arrows turn the view by 90°, the small button
 /// below goes back to isometric. Also draws the X/Y/Z triad.
 pub fn view_cube(app: &mut App, ui: &Ui, rect: egui::Rect) {
@@ -1116,8 +1116,8 @@ fn point_in_quad(p: Pos2, q: &[Pos2]) -> bool {
     true
 }
 
-/// Vertical strip of view tools on the right edge of the Part Studio viewport,
-/// like Onshape's: section, X-ray, dimensions, measure, zoom to fit, views.
+/// Vertical strip of view tools on the right edge of the Part Studio viewport:
+/// section, X-ray, dimensions, measure, zoom to fit, views.
 pub fn view_tools(app: &mut App, ui: &Ui, rect: egui::Rect) {
     let pal = crate::theme::pal();
     // below the view cube when there is room, else beside it, so it never covers the cube
