@@ -520,6 +520,39 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("cad-rust-app/workspace-1", body)
 
+    def test_folders_without_rcad_serve(self):
+        # projects kept in folders, two of them with the same name, names with spaces
+        doc = open(os.path.join(self.projects_dir, "Bracket", "bracket.json")).read()
+        for rel in ("Tool rack/Lock rings/softjaw.json", "Tool rack/Lock rings/jigs/drill jig.json",
+                    "CNC/Fixtures/Vise jaw/Vise jaw.json", "Archive/Vise jaw/Vise jaw.json", "loose.json"):
+            os.makedirs(os.path.dirname(os.path.join(self.projects_dir, rel)) or self.projects_dir, exist_ok=True)
+            with open(os.path.join(self.projects_dir, rel), "w") as f:
+                f.write(doc)
+        os.makedirs(os.path.join(self.projects_dir, "Synced", "repo", ".git"))
+        os.makedirs(os.path.join(self.projects_dir, "Synced", "repo", "parts"))
+        with open(os.path.join(self.projects_dir, "Synced", "repo", "parts", "arm.json"), "w") as f:
+            f.write(doc)
+        got = {}
+        for d in self.doc():
+            rel = base64.urlsafe_b64decode(d["id"].split("-", 1)[1] + "==").decode()
+            got[rel] = (d["folder"], d["project"], d["name"])
+        self.assertEqual(got, {
+            "Bracket/bracket.json": ("", "Bracket", "bracket"),
+            "Tool rack/Lock rings/softjaw.json": ("Tool rack", "Lock rings", "softjaw"),
+            # a project's own folders belong to it
+            "Tool rack/Lock rings/jigs/drill jig.json": ("Tool rack", "Lock rings", "drill jig"),
+            "CNC/Fixtures/Vise jaw/Vise jaw.json": ("CNC/Fixtures", "Vise jaw", "Vise jaw"),
+            "Archive/Vise jaw/Vise jaw.json": ("Archive", "Vise jaw", "Vise jaw"),
+            # a git repository is a project even with no document at its top
+            "Synced/repo/parts/arm.json": ("Synced", "repo", "arm"),
+            "loose.json": ("", "loose", "loose"),
+        })
+        # one document says where it is too, and opens by its id
+        did = next(d["id"] for d in self.doc() if d["name"] == "drill jig")
+        st, d = self.req("GET", f"/api/doc/{did}")
+        self.assertEqual((st, d["folder"], d["project"], d["name"]), (200, "Tool rack", "Lock rings", "drill jig"))
+        self.assertEqual(rp.place("/nowhere", "a/b/c.json", lambda d: d.endswith("/a/b")), ("a", "b"))
+
     def test_ids_stay_inside_the_project_folders(self):
         outside = os.path.join(self.tmp, "secret.json")
         with open(outside, "w") as f:

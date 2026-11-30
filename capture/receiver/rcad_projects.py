@@ -211,6 +211,34 @@ def check_chat(path, doc_name):
     return None
 
 
+def is_project_dir(d):
+    """Whether a folder is a project, as rcad serve decides (src/serve.rs): it holds a document
+    itself, or is a git repository. Everything below a project belongs to it; any other folder is
+    a folder of projects."""
+    if os.path.exists(os.path.join(d, ".git")):
+        return True
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    return any(not n.startswith(".") and n.endswith(".json") and os.path.isfile(os.path.join(d, n)) and is_doc(os.path.join(d, n))
+               for n in names)
+
+
+def place(root, rel, is_project=is_project_dir):
+    """Where the document `rel` (a path below the projects folder `root`) is kept: (folder, project),
+    with the folder its project sits in ("" at the top, "CNC/Fixtures" below) and the project's name:
+    the topmost folder on its path that is a project. A document lying in the projects folder itself
+    is its own project."""
+    parts = rel.replace(os.sep, "/").split("/")
+    for n in range(1, len(parts)):
+        if is_project(os.path.join(root, *parts[:n])):
+            return "/".join(parts[:n - 1]), parts[n - 1]
+    if len(parts) == 1:
+        return "", os.path.splitext(parts[0])[0]
+    return "/".join(parts[:-2]), parts[-2]  # (its own folder holds it, so this is only for a race)
+
+
 def is_doc(path):
     try:
         with open(path, "rb") as f:
@@ -556,14 +584,20 @@ class Projects:
         self.info_cache[path] = (st.st_mtime_ns, st.st_size, info)
         return info
 
-    def summary(self, i, rel, path):
+    def summary(self, i, rel, path, projects=None):
+        """A document's listing entry; `projects` caches which folders are projects during a scan."""
         st = os.stat(path)
         folder = os.path.dirname(path)
-        proj = rel.split(os.sep)[0] if os.sep in rel else os.path.splitext(rel)[0]
+        root = os.path.realpath(self.roots[i])
+        if projects is None:
+            projects = {}
+        is_project = lambda d: projects[d] if d in projects else projects.setdefault(d, is_project_dir(d))
+        where, proj = place(root, rel, is_project)
         return {
             "id": doc_id(i, rel),
             "name": os.path.splitext(os.path.basename(path))[0],
             "project": proj,
+            "folder": where,
             "path": path,
             "modified": int(st.st_mtime),
             "size": st.st_size,
@@ -598,7 +632,8 @@ class Projects:
         return short_repo(m.group(1)) if m else None
 
     def list_docs(self, auth=None):
-        docs = [self.summary(i, rel, p) for i, rel, p in self.scan()]
+        seen = {}
+        docs = [self.summary(i, rel, p, seen) for i, rel, p in self.scan()]
         docs.sort(key=lambda d: -d["modified"])
         out = {"roots": self.roots, "documents": docs, "rcad": bool(self.rcad), "claude": bool(shutil.which("claude"))}
         if self.serve_url:
@@ -610,7 +645,7 @@ class Projects:
                     s = by_id.get(d["id"])
                     if s:
                         d["project"] = s.get("project", d["project"])
-                        d["folder"] = s.get("folder", "")
+                        d["folder"] = s.get("folder", d["folder"])
                 out["projects"] = more.get("projects") or []
                 out["folders"] = more.get("folders") or []
         return out

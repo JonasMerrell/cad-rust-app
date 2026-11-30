@@ -104,6 +104,7 @@ class DocActivity : Activity() {
     private var attemptAt = 0
     private var attemptLen: Int? = null
     private var docChanged = false
+    private lateinit var placeLine: TextView
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,9 +125,20 @@ class DocActivity : Activity() {
 
         // ---- top bar: back · name · Features | Claude · ⋮
         val back = Ui.iconButton(this, "chevronRight", Ui.BAR_TEXT, desc = "Back") { finish() }.apply { rotation = 180f }
-        val title = Ui.text(this, name, 16f, Ui.BAR_TEXT, bold = true).apply {
+        val titleName = Ui.text(this, name, 16f, Ui.BAR_TEXT, bold = true).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        // where it is on netdash ("Tool rack / Lock rings"), so two documents of the same name can be told apart
+        placeLine = Ui.text(this, intent.getStringExtra("place").orEmpty(), 11.5f, Ui.BAR_DIM).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.START
+            visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        }
+        val title = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(titleName)
+            addView(placeLine)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = Ui.dp(context, 4) }
         }
         tabFeatures = Ui.barTab(this, "Features") { showPane(0, expand = true) }
@@ -1023,6 +1035,12 @@ class DocActivity : Activity() {
                 val d = a.get("/api/doc/${Api.enc(docId)}")
                 runOnUiThread {
                     detail = d
+                    // opened from GitHub or an old link: say where it is from what netdash says
+                    val where = Listing.place(d.optString("folder").let { if (it == "null") "" else it }, d.optString("project"), d.optString("name"))
+                    if (where.isNotEmpty() && placeLine.text.isEmpty()) {
+                        placeLine.text = where
+                        placeLine.visibility = View.VISIBLE
+                    }
                     if (first && names(tabKind().list).size <= index && !(kind == "studio" && index == 0)) {
                         // the remembered tab is gone (deleted on the computer, say)
                         kind = "studio"; index = 0; page = ""; studio = 0

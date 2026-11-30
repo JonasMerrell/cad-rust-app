@@ -22,12 +22,17 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var search: EditText
     private lateinit var header: TextView
-    private var docs: List<JSONObject> = emptyList()
+    private var listing = RListing(emptyList())
+    private var top = RDir("", "")
+    private var openDirs: MutableSet<String> = mutableSetOf()
+    /** A file being fetched to open it (one at a time). */
+    private var fetching: String? = null
     private var loading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        openDirs = prefs.openDirs.toMutableSet()
         val logo = android.widget.ImageView(this).apply {
             setImageResource(R.drawable.ic_launcher)
             layoutParams = LinearLayout.LayoutParams(Ui.dp(context, 30), Ui.dp(context, 30)).apply { marginStart = Ui.dp(context, 4); marginEnd = Ui.dp(context, 10) }
@@ -41,7 +46,7 @@ class MainActivity : Activity() {
         ).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 52)) }
         status = Ui.text(this, "", 12.5f, Ui.MUTED).apply { setPadding(Ui.dp(context, 14), Ui.dp(context, 8), Ui.dp(context, 14), Ui.dp(context, 4)) }
         search = EditText(this).apply {
-            hint = "Search documents"
+            hint = "Search documents and files"
             setSingleLine()
             textSize = 14f
             setTextColor(Ui.TEXT)
@@ -151,14 +156,14 @@ class MainActivity : Activity() {
             try {
                 val api = Api.connect(prefs)
                 val res = api.get("/api/projects")
-                val arr = res.optJSONArray("documents")
-                val out = (0 until (arr?.length() ?: 0)).map { arr!!.getJSONObject(it) }
+                val out = Listing.parse(res)
                 val notes = mutableListOf<String>()
                 if (!res.optBoolean("rcad", true)) notes += "rcad isn't installed on netdash, so models can't be shown"
                 if (!res.optBoolean("claude", true)) notes += "Claude Code isn't on netdash's PATH, so chats won't work"
                 runOnUiThread {
-                    docs = out
-                    header.text = "${out.size} on ${api.base.removePrefix("http://")}"
+                    listing = out
+                    top = Listing.tree(out)
+                    header.text = "${out.documents.size} on ${api.base.removePrefix("http://").removePrefix("https://")}"
                     status.text = notes.joinToString(". ")
                     status.visibility = if (notes.isEmpty()) View.GONE else View.VISIBLE
                     show()
@@ -176,58 +181,165 @@ class MainActivity : Activity() {
 
     private fun show() {
         list.removeAllViews()
-        val q = search.text.toString().trim().lowercase()
-        val shown = docs.filter { q.isEmpty() || it.optString("name").lowercase().contains(q) || it.optString("project").lowercase().contains(q) || it.optString("folder").lowercase().contains(q) }
-        if (shown.isEmpty() && docs.isNotEmpty()) list.addView(Ui.text(this, "No document matches.", 14f, Ui.MUTED).apply { setPadding(Ui.dp(context, 14), Ui.dp(context, 14), 0, 0) })
-        if (docs.isEmpty() && prefs.paired && !loading) {
+        val q = search.text.toString().trim()
+        val docs = listing.documents
+        if (docs.isEmpty() && listing.projects.isEmpty() && prefs.paired && !loading) {
             list.addView(Ui.text(this, "No rCAD documents in netdash's project folders yet. Tap New project to start one, open one from GitHub (the branch button), or save a document into rCAD Projects on netdash.", 14f, Ui.MUTED)
                 .apply { setPadding(Ui.dp(context, 14), Ui.dp(context, 14), Ui.dp(context, 14), 0) })
+            return
         }
-        for (d in shown) list.addView(docRow(d))
+        if (q.isNotEmpty()) {
+            // a search: every matching document and file, with where it is
+            val hits = Listing.search(listing, q)
+            if (hits.isEmpty()) list.addView(Ui.text(this, "Nothing matches.", 14f, Ui.MUTED).apply { setPadding(Ui.dp(context, 14), Ui.dp(context, 14), 0, 0) })
+            for (h in hits) list.addView(when (h) {
+                is Hit.Doc -> docRow(h.doc, 0, withPlace = true)
+                is Hit.File -> fileRow(h.file, 0, h.place)
+            })
+            return
+        }
+        // the newest few first, then every folder and project
+        if (docs.size > 6) {
+            list.addView(subHeader("Recent"))
+            for (d in Listing.recent(listing, 4)) list.addView(docRow(d, 0, withPlace = true))
+            list.addView(subHeader(if (listing.folders != null) "Folders and projects" else "Projects"))
+        }
+        showDir(top, 0)
     }
 
-    private fun docRow(d: JSONObject): View {
-        val name = d.optString("name")
-        val project = d.optString("project")
-        val chats = d.optInt("chats")
-        // where it is: its folders on netdash ("CNC / Fixtures"), then its project when not named after it
-        val place = d.optString("folder").split('/').filter { it.isNotEmpty() }.toMutableList()
-        if (project.isNotEmpty() && project != name) place.add(project)
-        val sub = buildList {
-            if (place.isNotEmpty()) add(place.joinToString(" / "))
-            add(Ui.ago(d.optLong("modified")))
-            if (chats > 0) add("$chats chat${if (chats == 1) "" else "s"}")
-            val remote = d.optString("remote").takeIf { it.isNotEmpty() && it != "null" }
-            if (remote != null) add("GitHub $remote") else if (d.optBoolean("git")) add("git")
-            if (d.optBoolean("busy")) add("Claude is working")
-        }.joinToString(" · ")
-        val busy = d.optBoolean("busy")
+    private fun subHeader(t: String) = Ui.text(this, t.uppercase(), 11.5f, Ui.MUTED, bold = true).apply {
+        letterSpacing = 0.06f
+        setPadding(Ui.dp(context, 14), Ui.dp(context, 14), Ui.dp(context, 14), Ui.dp(context, 4))
+    }
+
+    private fun showDir(dir: RDir, depth: Int) {
+        for (d in dir.sortedDirs()) {
+            val open = d.path in openDirs
+            list.addView(dirRow(d, depth, open))
+            if (open) showDir(d, depth + 1)
+        }
+        for (doc in dir.sortedDocs()) list.addView(docRow(doc, depth, withPlace = false))
+        for (f in dir.sortedFiles()) list.addView(fileRow(f, depth, null))
+    }
+
+    private fun indent(depth: Int) = Ui.dp(this, 14 + 18 * depth.coerceAtMost(6))
+
+    /** A row with an icon, a title and a line under it; [right] at the end. */
+    private fun row(depth: Int, icon: String, iconColor: Int, title: String, sub: String, subColor: Int = Ui.MUTED, titleColor: Int = Ui.TEXT,
+                    right: View? = null, onLong: (() -> Unit)? = null, onClick: () -> Unit): View {
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(Ui.text(context, name, 15.5f, bold = true).apply { isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END })
-            addView(Ui.text(context, sub, 12.5f, if (busy) Ui.ACCENT else Ui.MUTED).apply { isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END })
+            addView(Ui.text(context, title, 15.5f, titleColor, bold = titleColor == Ui.TEXT).apply { isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END })
+            if (sub.isNotEmpty()) addView(Ui.text(context, sub, 12.5f, subColor).apply { isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END })
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             background = Ui.pressable(null)
-            setPadding(Ui.dp(context, 14), Ui.dp(context, 11), Ui.dp(context, 10), Ui.dp(context, 11))
-            addView(android.widget.ImageView(context).apply { setImageDrawable(Icon(context, "partStudio", Ui.ACCENT, 24)) },
-                LinearLayout.LayoutParams(Ui.dp(context, 24), Ui.dp(context, 24)).apply { marginEnd = Ui.dp(context, 12) })
+            setPadding(indent(depth), Ui.dp(context, 10), Ui.dp(context, 10), Ui.dp(context, 10))
+            addView(android.widget.ImageView(context).apply { setImageDrawable(Icon(context, icon, iconColor, 22)) },
+                LinearLayout.LayoutParams(Ui.dp(context, 22), Ui.dp(context, 22)).apply { marginEnd = Ui.dp(context, 12) })
             addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(android.widget.ImageView(context).apply { setImageDrawable(Icon(context, "chevronRight", Ui.FAINT, 18)) })
+            if (right != null) addView(right)
             isClickable = true
-            setOnClickListener { open(d.optString("id"), name) }
+            setOnClickListener { onClick() }
+            if (onLong != null) setOnLongClickListener { onLong(); true }
         }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(row)
-            addView(Ui.divider(context).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = Ui.dp(context, 50) })
+            addView(Ui.divider(context).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = indent(depth) + Ui.dp(context, 34) })
         }
     }
 
-    private fun open(id: String, name: String) {
-        startActivity(Intent(this, DocActivity::class.java).putExtra("doc", id).putExtra("name", name))
+    private fun chevron(open: Boolean) = android.widget.ImageView(this).apply {
+        setImageDrawable(Icon(context, if (open) "chevronDown" else "chevronRight", Ui.FAINT, 18))
+    }
+
+    /** A folder of projects or a project: tap to open or close it; a project's own document opens from its row. */
+    private fun dirRow(d: RDir, depth: Int, open: Boolean): View {
+        val n = d.count()
+        val sub = if (d.project) {
+            listOfNotNull("$n file${if (n == 1) "" else "s"}", "git".takeIf { d.git }).joinToString(" · ")
+        } else {
+            val items = d.dirs.size + d.docs.size
+            "$items item${if (items == 1) "" else "s"}"
+        }
+        val main = d.mainDoc()
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            if (main != null) addView(Ui.outlineButton(context, "Open") { open(main.id, main.name, main.place) }.apply { minHeight = Ui.dp(context, 32) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(context, 32)).apply { marginEnd = Ui.dp(context, 6) })
+            addView(chevron(open))
+        }
+        return row(depth, if (d.project) "project" else "folder", if (d.project) Ui.ACCENT else Ui.MUTED, d.name, sub, right = right,
+            onLong = if (!d.project && !d.inProject && listing.folders != null) ({ newProjectDialog(d.path) }) else null) {
+            if (open) openDirs.removeAll { it == d.path || it.startsWith(d.path + "/") } else openDirs.add(d.path)
+            prefs.openDirs = openDirs
+            show()
+        }
+    }
+
+    private fun docRow(d: RDoc, depth: Int, withPlace: Boolean): View {
+        val sub = buildList {
+            if (withPlace && d.place.isNotEmpty()) add(d.place)
+            add(Ui.ago(d.modified))
+            if (d.chats > 0) add("${d.chats} chat${if (d.chats == 1) "" else "s"}")
+            if (d.remote != null) add("GitHub ${d.remote}") else if (d.git && withPlace) add("git")
+            if (d.busy) add("Claude is working")
+        }.filter { it.isNotEmpty() }.joinToString(" · ")
+        return row(depth, "partStudio", Ui.ACCENT, d.name, sub, if (d.busy) Ui.ACCENT else Ui.MUTED) { open(d.id, d.name, d.place) }
+    }
+
+    /** Another file of a project (a drawing, an export, a STEP): tap to fetch it and open it in an app for it. */
+    private fun fileRow(f: RFile, depth: Int, place: String?): View {
+        val sub = listOfNotNull(place?.takeIf { it.isNotEmpty() }, Ui.ago(f.modified).takeIf { it.isNotEmpty() }, Listing.size(f.size)).joinToString(" · ")
+        val key = f.projectId + "/" + f.path
+        val right = if (fetching == key) android.widget.ProgressBar(this).apply { isIndeterminate = true; layoutParams = LinearLayout.LayoutParams(Ui.dp(context, 22), Ui.dp(context, 22)) } else null
+        return row(depth, "file", Ui.FAINT, f.name, sub, titleColor = Ui.MUTED, right = right) { openFile(f) }
+    }
+
+    private fun openFile(f: RFile) {
+        if (fetching != null) return
+        val key = f.projectId + "/" + f.path
+        fetching = key
+        show()
+        Thread {
+            try {
+                val api = Api.connect(prefs)
+                // kept by project and path, so two projects' "drawing.pdf" don't overwrite each other
+                val dir = java.io.File(cacheDir, "files/" + f.projectId.replace(Regex("[^A-Za-z0-9_-]"), "_") + "/" + f.path.substringBeforeLast('/', ""))
+                val dest = java.io.File(dir, f.name)
+                api.download(Listing.fileUrlPath(f.projectId, f.path), dest)
+                runOnUiThread { viewFile(dest) }
+            } catch (e: IOException) {
+                runOnUiThread { toast(e.message ?: "Couldn't fetch ${f.name}") }
+            } finally {
+                runOnUiThread { fetching = null; show() }
+            }
+        }.start()
+    }
+
+    private fun viewFile(file: java.io.File) {
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", file)
+        val type = Listing.mimeType(file.name)
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(view)
+        } catch (e: android.content.ActivityNotFoundException) {
+            // nothing on the phone opens it (a STEP file, say): offer to send it somewhere instead
+            val send = Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try {
+                startActivity(Intent.createChooser(send, "No app here opens ${file.name}. Send it to…"))
+            } catch (e2: android.content.ActivityNotFoundException) {
+                toast("No app on this phone opens ${file.name}")
+            }
+        }
+    }
+
+    private fun open(id: String, name: String, place: String = "") {
+        startActivity(Intent(this, DocActivity::class.java).putExtra("doc", id).putExtra("name", name).putExtra("place", place))
     }
 
     private fun field(hint: String, value: String = "", type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply {
@@ -236,20 +348,48 @@ class MainActivity : Activity() {
         inputType = type
     }
 
-    private fun newProjectDialog() {
+    /** A new project, kept in [inFolder] ("" at the top) or a folder picked here when netdash has folders. */
+    private fun newProjectDialog(inFolder: String = "") {
         val name = field("Project name, e.g. hex tray")
+        val folders = listing.folders
+        var folder = inFolder
+        val views = mutableListOf<View>(name)
+        if (folders != null) {
+            val choices = listOf("") + folders.sortedBy { it.lowercase() }
+            lateinit var pick: TextView
+            pick = Ui.combo(this, folderLabel(folder)) { v ->
+                val m = android.widget.PopupMenu(this, v)
+                choices.forEachIndexed { i, f -> m.menu.add(0, i, i, folderLabel(f)) }
+                m.setOnMenuItemClickListener { folder = choices[it.itemId]; pick.text = folderLabel(folder); true }
+                m.show()
+            }
+            views += Ui.text(this, "In the folder", 12.5f, Ui.MUTED).apply { setPadding(0, Ui.dp(context, 12), 0, Ui.dp(context, 4)) }
+            views += pick
+        }
         AlertDialog.Builder(this)
             .setTitle("New project")
-            .setMessage("Makes a folder with an empty document in netdash's rCAD Projects. Then ask Claude to design something.")
-            .setView(Ui.column(this, 20, name))
+            .setMessage("Makes a project folder with an empty document in netdash's rCAD Projects. Then ask Claude to design something.")
+            .setView(Ui.column(this, 20, *views.toTypedArray()))
             .setPositiveButton("Create") { _, _ ->
                 val n = name.text.toString().trim()
                 if (n.isEmpty()) return@setPositiveButton
                 Thread {
                     try {
                         val api = Api.connect(prefs)
-                        val res = api.post("/api/projects", JSONObject().put("name", n), readMs = 130000)
-                        runOnUiThread { open(res.getString("id"), n) }
+                        val body = JSONObject().put("name", n)
+                        if (folder.isNotEmpty()) body.put("folder", folder)
+                        val res = api.post("/api/projects", body, readMs = 130000)
+                        // the server may have cleaned the name up or numbered it ("hex tray 2")
+                        val project = res.optString("project").ifEmpty { n }
+                        val where = res.optString("folder", folder).let { if (it == "null") folder else it }
+                        runOnUiThread {
+                            if (where.isNotEmpty()) {
+                                // show it where it went when coming back to the list
+                                where.split('/').runningReduce { a, b -> "$a/$b" }.forEach { openDirs.add(it) }
+                                prefs.openDirs = openDirs
+                            }
+                            open(res.getString("id"), project, Listing.place(where, project, project))
+                        }
                     } catch (e: IOException) {
                         runOnUiThread { toast(e.message ?: "Could not make the project") }
                     }
@@ -258,6 +398,8 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null)
             .show()
     }
+
+    private fun folderLabel(f: String) = if (f.isEmpty()) "Top level (no folder)" else f.replace("/", " / ")
 
     private fun settingsDialog() {
         val urls = field("netdash address(es), comma separated", prefs.urls.joinToString(", "), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
