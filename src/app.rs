@@ -2147,7 +2147,7 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         match self.left_pane {
             LeftPane::Features => {
-                // features on top, parts pinned below, like Onshape
+                // features on top, parts pinned below
                 let total = ui.available_height();
                 let parts_h = if self.parts_open { (28.0 + 26.0 * self.result.bodies.len().max(1) as f32 + 14.0).min(total * 0.4) } else { 30.0 };
                 let props = self.picks.iter().any(|r| matches!(r, Ref::Body { .. }));
@@ -4264,7 +4264,7 @@ fn disclosure_row(ui: &mut Ui, label: &str, open: bool) -> egui::Response {
     resp
 }
 
-/// Onshape-style rollback bar: a thick grey bar under the last active feature.
+/// The rollback bar: a thick grey bar under the last active feature; drag it to build only the features above it.
 fn rollbar(ui: &mut Ui, rolled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::click_and_drag());
     let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 4.0, rect.center().y - 2.0), egui::pos2(rect.right() - 4.0, rect.center().y + 2.0));

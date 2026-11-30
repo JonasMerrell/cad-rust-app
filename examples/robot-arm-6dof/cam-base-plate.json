@@ -1,0 +1,22 @@
+[
+  {"tool": "new_document", "args": {}},
+  {"tool": "import_file", "args": {"path": "cut-Base-plate.step"}},
+  {"tool": "set_parts", "args": {"parts": [{"body": [1, 0], "name": "Base plate", "material": "Aluminium 6061", "color": "#c9d0d6", "finish": "metal"}]}},
+  {"tool": "create_cam", "args": {"name": "Base plate", "stock": {"side": 15, "top": 1, "bottom": 0, "material": "Aluminium"}, "post": "rcnc", "fixtures": [{"name": "Clamp front left", "min": [50, -4, 0.5], "max": [80, 5, 6]}, {"name": "Clamp front right", "min": [170, -4, 0.5], "max": [200, 5, 6]}, {"name": "Clamp back left", "min": [50, 245, 0.5], "max": [80, 254, 6]}, {"name": "Clamp back right", "min": [170, 245, 0.5], "max": [200, 254, 6]}]}},
+  {"tool": "cam_tool", "args": {"cam": 0, "preset": "Ø50 face mill, 4 flutes"}},
+  {"tool": "cam_tool", "args": {"cam": 0, "preset": "Ø3 flat end mill, 3 flutes"}},
+  {"tool": "cam_tool", "args": {"cam": 0, "preset": "Ø6 flat end mill, 3 flutes"}},
+  {"tool": "cam_tool", "args": {"cam": 0, "preset": "Ø8 flat end mill, 3 flutes"}},
+  {"tool": "cam_tool", "args": {"cam": 0, "preset": "Ø6 90° chamfer mill"}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "face", "tool": 1}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "bore", "tool": 2, "hole_max": 5, "stepdown": 0.25}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "bore", "tool": 3, "hole_min": 5, "hole_max": 10, "stepdown": 0.5}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "bore", "tool": 4, "hole_min": 10, "stepdown": 0.75}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "contour", "tool": 4, "tabs": 6, "stepdown": 0.75, "max_engagement": 1.0, "lead": 0}},
+  {"tool": "cam_op", "args": {"cam": 0, "kind": "chamfer", "tool": 5, "chamfer": 0.5}},
+  {"tool": "cam_info", "args": {"cam": 0}},
+  {"tool": "simulate_cam", "args": {"cam": 0, "path": "base-plate-sim.png", "width": 1400, "height": 1000}},
+  {"tool": "render_cam", "args": {"cam": 0, "path": "base-plate-paths.png", "width": 1400, "height": 1000}},
+  {"tool": "export_gcode", "args": {"cam": 0, "path": "base-plate.nc"}},
+  {"tool": "save_document", "args": {"path": "base-plate-cam.json"}}
+]

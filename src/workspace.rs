@@ -1,5 +1,5 @@
-//! A workspace holds every tab of a project: Part Studios, Assemblies and
-//! Drawings, like an Onshape document.
+//! A workspace holds every tab of a document: Part Studios, Assemblies,
+//! Drawings, Manufacture, Simulation and PCB tabs.
 
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +70,7 @@ pub struct Workspace {
     pub pcbs: Vec<crate::pcb::Pcb>,
     #[serde(default)]
     pub active: Tab,
-    /// Saved snapshots (like Onshape versions), each a workspace JSON without versions.
+    /// Saved snapshots (named versions to go back to), each a workspace JSON without versions.
     #[serde(default)]
     pub versions: Vec<Version>,
     /// The order of the tab bar, as the user arranged it; tabs not listed follow, by type.

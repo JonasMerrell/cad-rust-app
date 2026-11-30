@@ -1,6 +1,6 @@
 //! Sketch inference while drawing: alignment with existing points, a weak grid,
 //! and the direction of a line being drawn (horizontal, vertical, parallel or
-//! perpendicular to a line), Onshape style. Pure geometry so it can be tested
+//! perpendicular to a line), offered as the cursor moves. Pure geometry so it can be tested
 //! without the UI.
 
 use std::collections::HashSet;

@@ -1,5 +1,5 @@
-//! Colours and egui styling. Two palettes: a light one modelled on Onshape
-//! (the default) and the original dark one from cad-app.html's CSS variables.
+//! Colours and egui styling. Two palettes: a light one with white panels
+//! and blue accents (the default) and the original dark one from cad-app.html's CSS variables.
 //! Colours are read through functions so the whole UI follows a theme switch.
 
 use std::sync::atomic::{AtomicBool, Ordering};

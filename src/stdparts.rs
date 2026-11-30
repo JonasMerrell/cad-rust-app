@@ -1,5 +1,5 @@
 //! Standard parts: ISO screws, nuts, washers, pins, bearings, motors, rods and extrusions,
-//! like Onshape's Standard Content. Each standard is a custom feature (a Rhai script holding
+//! inserted from the Library window. Each standard is a custom feature (a Rhai script holding
 //! its dimension table) in a "Standard parts" Part Studio, so a part stays parametric: edit
 //! the feature's size or length and every instance of it follows. Threads are not modelled.
 //!
