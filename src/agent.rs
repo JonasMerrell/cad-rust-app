@@ -781,15 +781,27 @@ impl Session {
                     "high" => pg::Quality::High,
                     _ => pg::Quality::Normal,
                 };
-                let job = pg::Job { photos: photos.clone(), method, quality, gpu: a.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true), glomap: a.get("glomap").and_then(|v| v.as_bool()).unwrap_or(true) };
+                let dense_size = match a.get("dense_size") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().filter(|n| (400..=10000).contains(n)).ok_or("dense_size is the depth maps' longest side in pixels, 400 to 10000 (e.g. 2000)")? as u32),
+                };
+                let job = pg::Job { photos: photos.clone(), method, quality, gpu: a.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true), glomap: a.get("glomap").and_then(|v| v.as_bool()).unwrap_or(true), dense_size };
                 let tools = pg::find_tools(&pg::Settings::load());
                 let (tx, rx) = std::sync::mpsc::channel();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 // steps to stderr as they start (the run takes minutes)
                 let printer = std::thread::spawn(move || {
                     for p in rx {
-                        if let pg::Progress::Step(i, n, name) = p {
-                            eprintln!("scan_photos: step {}/{n}: {name}", i + 1);
+                        match p {
+                            pg::Progress::Step(i, n, name) => eprintln!("scan_photos: step {}/{n}: {name}", i + 1),
+                            pg::Progress::Note(s) => eprintln!("scan_photos: {s}"),
+                            pg::Progress::Plan(est) => {
+                                let left: f64 = est.iter().map(|e| e.1).sum();
+                                if left > 0.0 {
+                                    eprintln!("scan_photos: estimated {} ({})", pg::duration_text(left), est.iter().filter(|e| e.1 > 0.0).map(|(n, t)| format!("{n} {}", pg::duration_text(*t))).collect::<Vec<_>>().join(", "));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 });
@@ -837,6 +849,13 @@ impl Session {
                 v["triangles"] = json!(scan.mesh.t.len());
                 v["notes"] = json!(scan.notes);
                 v["work_folder"] = json!(r.work.display().to_string());
+                v["photos"] = json!({"summary": r.report.summary(), "total": r.report.total, "used": r.report.used, "skipped": r.report.skipped, "sizes": r.report.sizes});
+                if !r.notes.is_empty() {
+                    v["run_notes"] = json!(r.notes);
+                }
+                v["depth_map_size"] = json!(job.depth_size());
+                v["cameras_json"] = json!(r.cameras_json.display().to_string());
+                v["frame"] = json!(scan.frame);
                 v
             }
             "export" => {
@@ -2022,7 +2041,7 @@ pub(crate) fn tools() -> Value {
         {"name": "edit_feature", "description": "Change a feature's params (same format as add_feature) or suppressed flag.", "inputSchema": obj(json!({"id": {"type": "integer"}, "params": {"type": "object"}, "suppressed": {"type": "boolean"}}), &["id"])},
         {"name": "set_rollback", "description": "Move the rollback bar, as in the editor's feature tree: only the first `at` features are built (later ones stay in the history, unbuilt), and new features go in at the bar. Omit at (or null) to build everything. describe gives the bar's place as rollback (null: at the end).", "inputSchema": obj(json!({"at": {"type": ["integer", "null"]}}), &[])},
         {"name": "delete_feature", "description": "Delete a feature.", "inputSchema": obj(json!({"id": {"type": "integer"}}), &["id"])},
-        {"name": "scan_photos", "description": "Photogrammetry: turn a folder of photos of a part (20+ overlapping shots all round it, on a textured table) into a mesh reference body in the active Part Studio, to measure and model against. Runs COLMAP (camera solve; dense surface with CUDA) and OpenMVS (dense surface on the CPU) as separate programs; work files go in <photos>/rcad-scan and a re-run with the same photos and settings carries on. method auto|colmap|openmvs|sparse, quality fast|normal|high. The mesh is cleaned: the table cut away (remove_table), stood on XY (level), thinned to about `triangles` (default 40000). scale: a number (mm per unit), {reference: [a, b, c]} sizes of a block beside the part (a 1-2-3 block is [25.4, 50.8, 76.2]; a ball [d]) found automatically, or {photo, a: [x, y], b: [x, y], mm} two marks clicked on an undistorted photo (rcad-scan/dense/images). Capture-app folders with a session.json reference block are scaled from it by default. Takes minutes to hours.", "inputSchema": obj(json!({"photos": {"type": "string"}, "method": {"type": "string"}, "quality": {"type": "string"}, "gpu": {"type": "boolean"}, "glomap": {"type": "boolean"}, "level": {"type": "boolean"}, "remove_table": {"type": "boolean"}, "triangles": {"type": "integer"}, "scale": {}, "name": {"type": "string"}}), &["photos"])},
+        {"name": "scan_photos", "description": "Photogrammetry: turn a folder of photos of a part (20+ overlapping shots all round it, on a textured table) into a mesh reference body in the active Part Studio, to measure and model against. Runs COLMAP (camera solve; dense surface with CUDA) and OpenMVS (dense surface on the CPU) as separate programs; work files go in <photos>/rcad-scan and a re-run with the same photos and settings carries on. method auto|colmap|openmvs|sparse, quality fast|normal|high. The mesh is cleaned: the table cut away (remove_table), stood on XY (level), thinned to about `triangles` (default 40000). scale: a number (mm per unit), {reference: [a, b, c]} sizes of a block beside the part (a 1-2-3 block is [25.4, 50.8, 76.2]; a ball [d]) found automatically, or {photo, a: [x, y], b: [x, y], mm} two marks clicked on an undistorted photo (rcad-scan/dense/images). Capture-app folders with a session.json reference block are scaled from it by default. dense_size: the depth maps' longest side in pixels (default from quality: 1200/2000/3200; the dense step's time grows with its square). Photos of different pixel sizes get a camera each; the result says how many photos were used and why any were skipped (photos), and cameras_json is the camera solution in JSON (intrinsics, poses, and the frame: x_mm = mm_per_unit * rotation * (x - origin)). Takes minutes to hours.", "inputSchema": obj(json!({"photos": {"type": "string"}, "method": {"type": "string"}, "quality": {"type": "string"}, "gpu": {"type": "boolean"}, "glomap": {"type": "boolean"}, "level": {"type": "boolean"}, "remove_table": {"type": "boolean"}, "triangles": {"type": "integer"}, "dense_size": {"type": "integer"}, "scale": {}, "name": {"type": "string"}}), &["photos"])},
         {"name": "import_file", "description": "Import a STEP, IGES, STL or OBJ file into the active Part Studio as a feature; the file is stored in the document. A .dxf or .svg drawing goes into a sketch instead: sketch_id (default a new sketch on plane, default top, named after the file), scale, at [x,y] offset; DXF lines, arcs, circles, polylines (with bulges), splines, ellipses and block inserts, in the file's units ($INSUNITS, unitless = mm); SVG paths in mm at 96 px/inch, Y up from the page bottom, curves as fixed outlines. STEP/IGES give exact solids. STL/OBJ meshes become solids (or surfaces if not closed); merge_faces (default true) joins coplanar triangles into flat faces you can sketch on. scale converts units, e.g. 25.4 for a file in inches. Then use list_geometry and add features as usual.", "inputSchema": obj(json!({"path": {"type": "string"}, "scale": {"type": ["number", "string"]}, "merge_faces": {"type": "boolean"}, "name": {"type": "string"}, "sketch_id": {"type": "integer"}, "plane": {}, "at": {"type": "array"}}), &["path"])},
         {"name": "printability", "description": "3D-printing check of the parts as they sit (Z up, build plate at the lowest point): area of downward faces steeper than the overhang limit (default 45° from vertical, these need supports) and of walls thinner than min_wall (default 0.8 mm), with example points.", "inputSchema": obj(json!({"overhang": {"type": "number"}, "min_wall": {"type": "number"}}), &[])},
         {"name": "send_to_slicer", "description": "Export the parts as STL and slice them with the OrcaSlicer command line (orca-slice: Jonas's fork and SimpleCore presets; the command is the app's 3D printing setting). Returns the G-code path, estimated time, filament grams and layers. Only slices: it never uploads to the printer or starts a print.", "inputSchema": obj(json!({"tolerance": {"type": "number"}, "name": {"type": "string"}, "printer": {"type": "string"}, "process": {"type": "string"}, "filament": {"type": ["string", "array"], "items": {"type": "string"}}, "lane": {"type": "integer"}, "support": {"type": "string", "enum": ["off", "normal", "tree"]}, "set": {"type": "array", "items": {"type": "string"}}, "output": {"type": "string"}}), &[])},

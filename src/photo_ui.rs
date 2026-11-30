@@ -15,7 +15,7 @@ use egui::{Color32, RichText, Ui};
 use crate::app::{App, ToastKind};
 use crate::doc::Op;
 use crate::photo_mesh::Cleanup;
-use crate::photogrammetry::{self as pg, Method, Progress, Quality, Reconstruction, Scale, Scan, Settings, Tools};
+use crate::photogrammetry::{self as pg, Method, Progress, Quality, Reconstruction, Scale, Scan, Settings, SizeGroup, Tools};
 use crate::theme;
 
 enum Msg {
@@ -30,6 +30,11 @@ struct Running {
     frac: Option<f32>,
     lines: Vec<String>,
     started: Instant,
+    /// When the current step started, and each step's estimated seconds.
+    step_started: Instant,
+    plan: Vec<(String, f64)>,
+    /// What rCAD decided on the way (retries and why, photos skipped).
+    notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +77,11 @@ pub struct PhotoUi {
     zoom: f32,
     clicks: Vec<[f64; 2]>,
     finishing: Option<Receiver<Result<Scan, String>>>,
+    /// Depth-map size (None: from the quality).
+    dense_size: Option<u32>,
+    /// The photo folder's size groups (read in the background: it opens every photo).
+    groups: Option<(PathBuf, usize, Vec<SizeGroup>)>,
+    groups_rx: Option<Receiver<(PathBuf, usize, Vec<SizeGroup>)>>,
 }
 
 impl Default for PhotoUi {
@@ -100,6 +110,9 @@ impl Default for PhotoUi {
             zoom: 1.0,
             clicks: vec![],
             finishing: None,
+            dense_size: None,
+            groups: None,
+            groups_rx: None,
         }
     }
 }
@@ -208,6 +221,38 @@ fn setup_ui(p: &mut PhotoUi, ui: &mut Ui) {
                 line += " · an earlier run carries on";
             }
             ui.label(RichText::new(line).color(theme::muted()));
+            // the photo sizes (each gets its own camera), read in the background
+            match &p.groups {
+                Some((d, k, g)) if *d == dir && *k == n => {
+                    if g.len() > 1 {
+                        ui.label(
+                            RichText::new(format!("{} photo sizes: {}. Each size gets its own camera.", g.len(), g.iter().map(|x| x.label()).collect::<Vec<_>>().join(", ")))
+                                .color(theme::muted()),
+                        );
+                    }
+                }
+                _ if p.groups_rx.is_none() && n > 0 => {
+                    let (tx, rx) = channel();
+                    let d = dir.clone();
+                    std::thread::spawn(move || {
+                        let names = pg::photos_in(&d);
+                        let g = pg::size_groups(&d, &names);
+                        let _ = tx.send((d, names.len(), g));
+                    });
+                    p.groups_rx = Some(rx);
+                }
+                _ => {}
+            }
+            if let Some(rx) = &p.groups_rx {
+                match rx.try_recv() {
+                    Ok(g) => {
+                        p.groups = Some(g);
+                        p.groups_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => p.groups_rx = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(200)),
+                }
+            }
         }
         ui.add_space(4.0);
         egui::Grid::new("scan-opts").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -225,6 +270,7 @@ fn setup_ui(p: &mut PhotoUi, ui: &mut Ui) {
                 }
             });
             ui.end_row();
+            dense_size_ui(p, ui);
             ui.label("");
             ui.horizontal(|ui| {
                 let cuda = p.tools.as_ref().is_some_and(|t| t.cuda);
@@ -254,7 +300,27 @@ fn setup_ui(p: &mut PhotoUi, ui: &mut Ui) {
         let overall = (*i as f32 + r.frac.unwrap_or(0.0)) / (*n).max(1) as f32;
         ui.add(egui::ProgressBar::new(overall).show_percentage());
         let secs = r.started.elapsed().as_secs();
-        ui.label(RichText::new(format!("{}:{:02} so far", secs / 60, secs % 60)).color(theme::muted()));
+        // time left in this step: from how far the program says it is, or the estimate
+        let in_step = r.step_started.elapsed().as_secs_f64();
+        let est = r.plan.get(*i).map(|e| e.1).unwrap_or(0.0);
+        let left_here = match r.frac {
+            Some(f) if f > 0.05 && in_step > 20.0 => in_step * (1.0 - f as f64) / f as f64,
+            _ => (est - in_step).max(0.0),
+        };
+        let left_after: f64 = r.plan.iter().skip(i + 1).map(|e| e.1).sum();
+        let mut line = format!("{}:{:02} so far", secs / 60, secs % 60);
+        if est > 0.0 || left_after > 0.0 {
+            line += &format!(
+                " · this step about {} more (estimate {}) · about {} in all left",
+                pg::duration_text(left_here),
+                pg::duration_text(est),
+                pg::duration_text(left_here + left_after)
+            );
+        }
+        ui.label(RichText::new(line).color(theme::muted()));
+        for note in &r.notes {
+            ui.label(RichText::new(note).color(warn_colour()));
+        }
         egui::Frame::new().fill(theme::input_fill()).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             for l in &r.lines {
@@ -270,9 +336,21 @@ fn setup_ui(p: &mut PhotoUi, ui: &mut Ui) {
         if let Err(e) = &ready {
             ui.label(RichText::new(e).color(theme::error()));
         }
-        if ui.add_enabled(ok, egui::Button::new(RichText::new("Start").strong())).clicked() {
-            start(p);
-        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ok, egui::Button::new(RichText::new("Start").strong())).clicked() {
+                start(p);
+            }
+            if let (Some(t), Some((d, _, g))) = (&p.tools, &p.groups)
+                && *d == Path::new(p.folder.trim())
+                && let Ok(est) = pg::estimate(&job(p), t, g)
+            {
+                let total: f64 = est.iter().map(|e| e.1).sum();
+                ui.label(RichText::new(format!("about {} on this computer (rough)", pg::duration_text(total))).color(theme::muted())).on_hover_text(
+                    est.iter().map(|(n, s)| format!("{n}: {}", pg::duration_text(*s))).collect::<Vec<_>>().join("\n")
+                        + "\n\nEstimates learn from the runs on this computer; steps an earlier run finished are skipped.",
+                );
+            }
+        });
     }
     if let Some(e) = &p.error {
         ui.add_space(4.0);
@@ -327,9 +405,38 @@ fn programs_ui(p: &mut PhotoUi, ui: &mut Ui) {
     });
 }
 
+fn job(p: &PhotoUi) -> pg::Job {
+    pg::Job { photos: PathBuf::from(p.folder.trim()), method: p.method, quality: p.quality, gpu: p.gpu, glomap: p.glomap, dense_size: p.dense_size }
+}
+
+/// The depth-map size, with what each costs.
+fn dense_size_ui(p: &mut PhotoUi, ui: &mut Ui) {
+    let Some(t) = p.tools.clone() else { return };
+    let est = match &p.groups {
+        Some((d, _, g)) if *d == Path::new(p.folder.trim()) => pg::dense_estimates(&job(p), &t, g),
+        _ => vec![],
+    };
+    let cost = |px: u32| est.iter().find(|e| e.0 == px).map(|e| format!(" · about {}", pg::duration_text(e.1))).unwrap_or_default();
+    let auto = Quality::ALL.iter().find(|q| **q == p.quality).map(|q| pg::Job { dense_size: None, quality: *q, ..job(p) }.depth_size()).unwrap_or(2000);
+    ui.label("Depth maps");
+    let text = |v: Option<u32>| match v {
+        None => format!("{auto} px (from the quality){}", cost(auto)),
+        Some(px) => format!("{px} px{}", cost(px)),
+    };
+    egui::ComboBox::from_id_salt("scan-dense-size").selected_text(text(p.dense_size)).width(240.0).show_ui(ui, |ui| {
+        ui.selectable_value(&mut p.dense_size, None, text(None));
+        for px in pg::DENSE_SIZES {
+            ui.selectable_value(&mut p.dense_size, Some(px), text(Some(px)));
+        }
+    })
+    .response
+    .on_hover_text("The photos' longest side for the dense surface. More pixels show finer detail; the time grows with the square of the size. The times are rough and learn from the runs on this computer.");
+    ui.end_row();
+}
+
 fn start(p: &mut PhotoUi) {
     let Some(tools) = p.tools.clone() else { return };
-    let job = pg::Job { photos: PathBuf::from(p.folder.trim()), method: p.method, quality: p.quality, gpu: p.gpu, glomap: p.glomap };
+    let job = job(p);
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
@@ -347,7 +454,17 @@ fn start(p: &mut PhotoUi) {
         let _ = tx.send(Msg::Done(r));
     });
     p.error = None;
-    p.running = Some(Running { rx, cancel, step: (0, 1, "Starting".into()), frac: None, lines: vec![], started: Instant::now() });
+    p.running = Some(Running {
+        rx,
+        cancel,
+        step: (0, 1, "Starting".into()),
+        frac: None,
+        lines: vec![],
+        started: Instant::now(),
+        step_started: Instant::now(),
+        plan: vec![],
+        notes: vec![],
+    });
 }
 
 fn poll(app: &mut App, ctx: &egui::Context) {
@@ -360,7 +477,10 @@ fn poll(app: &mut App, ctx: &egui::Context) {
                 Msg::Progress(Progress::Step(i, n, s)) => {
                     r.step = (i, n, s);
                     r.frac = None;
+                    r.step_started = Instant::now();
                 }
+                Msg::Progress(Progress::Plan(e)) => r.plan = e,
+                Msg::Progress(Progress::Note(s)) => r.notes.push(s),
                 Msg::Progress(Progress::Fraction(f)) => r.frac = Some(f),
                 Msg::Progress(Progress::Line(l)) => {
                     r.lines.push(l.chars().take(110).collect());
@@ -420,6 +540,7 @@ fn poll(app: &mut App, ctx: &egui::Context) {
 fn finish_ui(p: &mut PhotoUi, ui: &mut Ui) -> bool {
     let Some(rec) = p.recon.clone() else { return false };
     ui.label(RichText::new(format!("Reconstructed with {}. Now clean it up and set its size.", rec.method_label())).strong());
+    photos_used_ui(&rec, ui);
     ui.add_space(4.0);
     ui.checkbox(&mut p.cleanup.remove_table, "Cut away the table and loose bits");
     ui.checkbox(&mut p.cleanup.level, "Stand the part on XY (from the table)");
@@ -485,6 +606,30 @@ fn finish_ui(p: &mut PhotoUi, ui: &mut Ui) -> bool {
         ui.label(RichText::new(e).color(theme::error()));
     }
     add
+}
+
+/// "97 of 121 photos used, 24 skipped (...)", the skipped photos and why, and the notes.
+fn photos_used_ui(rec: &Reconstruction, ui: &mut Ui) {
+    let r = &rec.report;
+    if r.total > 0 {
+        let col = if r.skipped.is_empty() { theme::muted() } else { warn_colour() };
+        ui.label(RichText::new(r.summary()).color(col));
+        if !r.skipped.is_empty() {
+            egui::CollapsingHeader::new(format!("{} skipped photos", r.skipped.len())).id_salt("scan-skipped").show(ui, |ui| {
+                for k in &r.skipped {
+                    ui.label(RichText::new(format!("{}: {}", k.name, k.reason)).small());
+                }
+            });
+        }
+    }
+    for n in rec.notes.iter().filter(|n| **n != r.summary()) {
+        ui.label(RichText::new(n).small().color(theme::muted()));
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Camera solution:").small().color(theme::muted()));
+        ui.label(RichText::new(rec.cameras_json.display().to_string()).small().monospace().color(theme::muted()))
+            .on_hover_text("Intrinsics, every photo's pose and, once added, the scan's scale and level, in plain JSON");
+    });
 }
 
 fn ruler_ui(p: &mut PhotoUi, rec: &Reconstruction, ui: &mut Ui) {
@@ -615,4 +760,9 @@ impl Reconstruction {
     fn method_label(&self) -> &'static str {
         self.method.label()
     }
+}
+
+/// Amber, for things worth noticing that aren't errors (photos skipped, retries).
+fn warn_colour() -> Color32 {
+    if theme::is_dark() { Color32::from_rgb(230, 170, 70) } else { Color32::from_rgb(170, 105, 10) }
 }
