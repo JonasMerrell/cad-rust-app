@@ -4,8 +4,16 @@ A phone app for looking at rCAD designs and designing with Claude. The phone doe
 and holds no Claude sign-in: everything runs on a computer at home (netdash), and the phone talks
 to the same small service the rCAD Capture app uploads photos to.
 
-- **Documents**: every rCAD document in netdash's project folders, newest first, with search.
-  *New* makes a project folder with an empty document.
+- **Documents**: every rCAD document in netdash's project folders as the same tree as the
+  editor's netdash tab: folders of projects ("Tool rack"), projects ("Lock rings", with *Open* for
+  the document named after the project) and in each its documents and other files (drawings,
+  STEP and STL exports…), with the newest few under *Recent*. Tap a folder or project to open or
+  close it (the app remembers which are open). Search matches every word of the path (`cnc test`,
+  `lock soft`) across documents and files and says where each one is. Tap a file to fetch it
+  and open it in an app for it (or send it on when nothing opens it). The document screen shows
+  its folders under its name, so two projects of the same name in different folders are told
+  apart. *New project* makes a project with an empty document, in a folder picked there or, from
+  a long press on a folder, in that one.
 - **Look**: the OrcaSlicer phone app's: a dark top bar with the Features and Claude tabs, the model
   on a light scene, and a white tray you drag up from the bottom (the model stays framed above it),
   with a blue accent. The icons are the editor's own (`gen_icons.py` copies them from
@@ -127,8 +135,10 @@ the same public sideload key as rCAD Capture, so new builds install over old one
 
 All on the receiver's port and token (see `capture/receiver/rcad_projects.py`):
 
-    GET  /api/projects                     documents
-    POST /api/projects {"name"}            new project
+    GET  /api/projects                     documents (each with its "project" and "folder"), and from
+                                           rcad serve the "projects" (with their other "files") and "folders"
+    POST /api/projects {"name", "folder"?} new project → {"id", "project", "folder"}
+    GET  /api/project/<pid>/file/<path>    one of a project's other files
     GET  /api/doc/<id>                     tabs, saved chats, running request
     GET  /api/doc/<id>/view?studio=N|assembly=N|cam=N|drawing=N|simulation=N|pcb=N[&page=P]&t=<token>
     GET  /api/doc/<id>/tree?studio=N|assembly=N|cam=N|drawing=N|simulation=N|pcb=N   feature tree, variables, parts / instances, mates /

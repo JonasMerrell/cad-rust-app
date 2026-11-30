@@ -54,6 +54,11 @@ class Prefs(context: Context) {
     fun tabFor(doc: String): String? = sp.getString("tab:$doc", null)
     fun setTabFor(doc: String, tab: String) = sp.edit().putString("tab:$doc", tab).apply()
 
+    /** The folders and projects open in the document tree, by path ("Tool rack/Lock rings"). */
+    var openDirs: Set<String>
+        get() = sp.getStringSet("openDirs", emptySet())?.toSet() ?: emptySet()
+        set(v) = sp.edit().putStringSet("openDirs", v).apply()
+
     fun orderedUrls(): List<String> {
         val all = urls
         val last = lastGoodUrl
@@ -99,6 +104,25 @@ class Api(val base: String, val token: String) {
         c.setFixedLengthStreamingMode(bytes.size)
         c.outputStream.use { it.write(bytes) }
         return read(c)
+    }
+
+    /** Fetch [path] into [dest] (written beside it first, so a broken download leaves nothing). */
+    fun download(path: String, dest: java.io.File, readMs: Int = 120000) {
+        val c = open(path, "GET", readMs = readMs)
+        try {
+            val code = c.responseCode
+            if (code !in 200..299) {
+                val text = c.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                val msg = try { JSONObject(text).optString("error") } catch (e: Exception) { "" }
+                throw ApiException(code, msg.ifEmpty { "HTTP $code" })
+            }
+            dest.parentFile?.mkdirs()
+            val part = java.io.File(dest.path + ".part")
+            c.inputStream.use { inp -> part.outputStream().use { inp.copyTo(it, 1 shl 16) } }
+            if (!part.renameTo(dest)) throw IOException("Can't keep ${dest.name}")
+        } finally {
+            c.disconnect()
+        }
     }
 
     fun ping(): JSONObject = read(open("/api/ping", "GET", connectMs = 2500, readMs = 4000))

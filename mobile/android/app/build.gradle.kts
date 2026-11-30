@@ -50,4 +50,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.coordinatorlayout:coordinatorlayout:1.2.0")
     implementation("com.google.android.material:material:1.12.0")
+    testImplementation("junit:junit:4.13.2")
+    // the real org.json for the JVM unit tests (Android's is a stub there)
+    testImplementation("org.json:json:20240303")
 }
