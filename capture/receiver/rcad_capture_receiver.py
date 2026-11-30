@@ -38,7 +38,7 @@ try:  # projects, web viewer and Claude chats for the rCAD phone app (installed 
 except ImportError:
     rcad_projects = None
 
-VERSION = "1.2"
+VERSION = "1.3"
 CONFIG_DIR = os.path.expanduser("~/.config/rcad-capture")
 TOKEN_FILE = os.path.join(CONFIG_DIR, "token")
 # Served at /rcad-capture.apk so the phone can install the app from netdash.
@@ -395,7 +395,9 @@ class Handler(BaseHTTPRequestHandler):
                                         "root": self.app.root, "free_bytes": du.free,
                                         "projects": bool(self.app.projects),
                                         # desktop rCAD can open and save the documents (/content, /files)
-                                        "files": bool(self.app.projects)})
+                                        "files": bool(self.app.projects),
+                                        # folders of projects, through rcad serve
+                                        "folders": bool(self.app.projects and self.app.projects.serve_url)})
         if not self.authed():
             return
         if p == ["api", "sessions"]:
@@ -520,6 +522,7 @@ def main(argv=None):
                    help="extra receiver URL the phone falls back to (e.g. over WireGuard); repeatable")
     s.add_argument("--projects", action="append", default=[],
                    help="rCAD project folder for the phone app (default: RCAD_PROJECTS, ~/Documents/rCAD Projects, ~/rCAD Projects); repeatable")
+    s.add_argument("--serve-url", help="rcad serve on this computer (e.g. http://127.0.0.1:8766), for folders of projects; without it there are none")
     s.add_argument("--rcad", help="the rcad program (default: RCAD_BIN, PATH, ~/src/cad-rust-app/target/release/rcad)")
     s.add_argument("--model", help="Claude model for phone chats when the phone doesn't pick one (default: the editor's setting)")
     s.add_argument("--auth", choices=["claude-code", "api-key", "console"],
@@ -532,7 +535,7 @@ def main(argv=None):
     if a.cmd == "pair-url":
         print(f"http://{a.host or primary_ip()}:{a.port}/pair?t={urllib.parse.quote(token)}")
         return 0
-    projects = rcad_projects.Projects(a.projects or None, a.rcad, a.model, a.auth) if rcad_projects else None
+    projects = rcad_projects.Projects(a.projects or None, a.rcad, a.model, a.auth, a.serve_url) if rcad_projects else None
     Handler.app = App(a.root, token, a.also_url, projects)
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.daemon_threads = True

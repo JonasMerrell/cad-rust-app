@@ -88,8 +88,10 @@ Agents use the same pairing (made in the editor):
 {"tool": "save_document", "args": {}}
 ```
 
-`remote` is the document's path on that computer, `<project folder>/<file>.json`
-as listed, or its id; an unknown one is an error listing what is there.
+`remote` is the document's path on that computer as listed, with the folders
+its project is kept in (`Tool rack/Lock rings/softjaw.json`; the project and
+file alone, `Lock rings/softjaw.json`, finds it too), or its id; an unknown one
+is an error listing what is there.
 `save_document` without a path writes the working copy and sends it back; if
 the remote copy changed since it was opened the call fails and says so (open it
 again to take theirs, or pass `"overwrite_remote": true` to replace theirs).

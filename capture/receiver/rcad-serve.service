@@ -1,0 +1,17 @@
+# systemd user unit for `rcad serve`, the folders of netdash's rCAD projects, behind the receiver
+# (which runs with --serve-url http://127.0.0.1:8766). Install: copy rcad to
+# ~/.local/share/rcad-serve/bin/rcad and this file to ~/.config/systemd/user/ then
+#   systemctl --user daemon-reload && systemctl --user enable --now rcad-serve
+[Unit]
+Description=rCAD project server (folders of projects) for the rCAD receiver
+After=network-online.target
+Before=rcad-capture-receiver.service
+
+[Service]
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/rcad-serve/bin/rcad serve --bind 127.0.0.1 --port 8766
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

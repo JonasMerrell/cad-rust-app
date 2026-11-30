@@ -2,12 +2,14 @@
 #   systemctl --user daemon-reload && systemctl --user enable --now rcad-capture-receiver
 [Unit]
 Description=rCAD netdash service (Capture photo uploads to ~/scans; projects, viewer and Claude chats for the rCAD phone app)
-After=network-online.target
+After=network-online.target rcad-serve.service
+# folders of projects come from rcad serve (rcad-serve.service); without it there are none
+Wants=rcad-serve.service
 
 [Service]
 # rcad and claude (Claude Code) are looked for on this PATH; RCAD_BIN can name rcad directly
 Environment=PATH=%h/.local/bin:%h/bin:%h/.npm-global/bin:%h/src/cad-rust-app/target/release:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 %h/.local/share/rcad-capture/rcad_capture_receiver.py serve --root %h/scans --port 8765
+ExecStart=/usr/bin/python3 %h/.local/share/rcad-capture/rcad_capture_receiver.py serve --root %h/scans --port 8765 --serve-url http://127.0.0.1:8766
 Restart=on-failure
 RestartSec=3
 

@@ -14,6 +14,8 @@
 //!     GET  /api/project/<pid>/file/<path>     one of the project's other files (listed in its "files")
 //!     POST /api/project/<pid>/move            {"folder"}: move the project into a folder ("" for the top): {"project_id", "documents"}
 //!     POST /api/folders                       {"name", "folder"?}: a new folder for projects: {"id", "path"}
+//!     POST /api/folder/<fid>/rename           {"name"}; /move {"folder"}; /remove (only an empty one):
+//!                                             {"id", "path", "documents"} (old id -> new id)
 //!     GET  /api/doc/<id>/content              the document, with its sha256 as ETag (If-None-Match: 304)
 //!     PUT  /api/doc/<id>/content              If-Match "<etag>" (412 when it changed here since), If-Match: *,
 //!                                             or ?copy=<name> for a new document beside it
@@ -508,6 +510,7 @@ impl Server {
             ["api", "project", pid, "documents"] => self.new_document(pid, text("name")),
             ["api", "project", pid, "move"] => self.move_project(pid, text("folder")),
             ["api", "folders"] => self.new_folder(text("name"), text("folder")),
+            ["api", "folder", fid, action @ ("rename" | "move" | "remove")] => self.folder_action(fid, action, body),
             _ => err(404, "not found"),
         }
     }
@@ -917,39 +920,110 @@ impl Server {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let Some(root) = self.roots.first().and_then(|r| std::fs::canonicalize(r).ok()) else { return err(500, "no projects folder") };
         let Some(name) = from.file_name() else { return err(400, "that's the projects folder") };
-        let to = parent.join(name);
         if parent.starts_with(&from) {
             return err(400, "a project can't go inside itself");
         }
-        let (old, new) = (rel_of(&root, &from).unwrap_or_default(), rel_of(&root, &to).unwrap_or_default());
-        let folder = rel_of(&root, &parent).unwrap_or_default();
+        let folder = self.roots.first().and_then(|r| rel_of(&std::fs::canonicalize(r).ok()?, &parent)).unwrap_or_default();
+        match self.move_dir(&from, &parent.join(name)) {
+            Ok((new, moved)) => ok(json!({"project_id": make_id(0, &new), "folder": folder, "documents": moved})),
+            Err(e) => e,
+        }
+    }
+
+    /// A folder of projects by its id: in the first projects folder, not a project nor inside one.
+    fn resolve_folder(&self, fid: &str) -> Option<PathBuf> {
+        let (i, rel) = split_id(fid)?;
+        if i != 0 {
+            return None;
+        }
+        let root = std::fs::canonicalize(self.roots.first()?).ok()?;
+        let p = std::fs::canonicalize(root.join(&rel)).ok()?;
+        let inside = p.strip_prefix(&root).ok()?;
+        if inside.as_os_str().is_empty() || inside.iter().any(|c| c.to_string_lossy().starts_with('.')) || !p.is_dir() {
+            return None;
+        }
+        (!p.ancestors().take_while(|a| *a != root).any(is_project_dir)).then_some(p)
+    }
+
+    /// Rename a folder of projects ({"name"}), move it into another ({"folder"}), or remove it
+    /// when it is empty.
+    fn folder_action(&self, fid: &str, action: &str, body: &Value) -> Res {
+        let Some(from) = self.resolve_folder(fid) else { return err(404, "no such folder") };
+        let Some(root) = self.roots.first().and_then(|r| std::fs::canonicalize(r).ok()) else { return err(500, "no projects folder") };
+        let old = rel_of(&root, &from).unwrap_or_default();
+        let text = |k: &str| body.get(k).and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let _g = self.write_lock.lock().unwrap();
+        let to = match action {
+            "rename" => {
+                let name = text("name");
+                if name.trim().is_empty() || name.trim().starts_with('.') {
+                    return err(400, "give the folder a name (not starting with a dot)");
+                }
+                from.with_file_name(crate::project::clean_name(&name))
+            }
+            "move" => {
+                // checked before folder_dir makes anything
+                let target = match clean_folder(&text("folder")) {
+                    Ok(t) => t,
+                    Err(e) => return err(400, e),
+                };
+                if target == old || target.starts_with(&format!("{old}/")) {
+                    return err(400, "a folder can't go inside itself");
+                }
+                let parent = match self.folder_dir(&target) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                parent.join(from.file_name().unwrap_or_default())
+            }
+            "remove" => {
+                if std::fs::read_dir(&from).map(|mut d| d.next().is_some()).unwrap_or(true) {
+                    return err(409, format!("{old} isn't empty: only an empty folder can be removed"));
+                }
+                return match std::fs::remove_dir(&from) {
+                    Ok(()) => ok(json!({"removed": old})),
+                    Err(e) => err(500, format!("can't remove {old}: {e}")),
+                };
+            }
+            _ => return err(404, "not found"),
+        };
+        match self.move_dir(&from, &to) {
+            Ok((new, moved)) => ok(json!({"id": make_id(0, &new), "path": new, "documents": moved})),
+            Err(e) => e,
+        }
+    }
+
+    /// Move a project or folder within the first projects folder (the write lock held), and
+    /// remember where its documents went so their old ids keep working: (its new path, old id ->
+    /// new id of each document).
+    fn move_dir(&self, from: &Path, to: &Path) -> Result<(String, serde_json::Map<String, Value>), Res> {
+        let Some(root) = self.roots.first().and_then(|r| std::fs::canonicalize(r).ok()) else { return Err(err(500, "no projects folder")) };
+        let (old, new) = (rel_of(&root, from).unwrap_or_default(), rel_of(&root, to).unwrap_or_default());
+        let mut moved = serde_json::Map::new();
         if to == from {
-            return ok(json!({"project_id": make_id(0, &new), "folder": folder, "documents": {}}));
+            return Ok((new, moved));
         }
         if to.exists() {
-            return err(409, format!("{new} is already there"));
+            return Err(err(409, format!("{new} is already there")));
         }
         let docs: Vec<String> = self.scan().into_iter().filter(|(r, rel, _)| *r == 0 && rel.starts_with(&format!("{old}/"))).map(|(_, rel, _)| rel).collect();
-        if let Err(e) = std::fs::rename(&from, &to) {
-            return err(500, format!("can't move {old}: {e}"));
+        if let Err(e) = std::fs::rename(from, to) {
+            return Err(err(500, format!("can't move {old}: {e}")));
         }
-        let mut moved = serde_json::Map::new();
-        {
-            let mut moves = self.moves.lock().unwrap();
-            for rel in &docs {
-                let now = format!("{new}{}", &rel[old.len()..]);
-                moved.insert(make_id(0, rel), json!(make_id(0, &now)));
-                moves.insert((0, rel.clone()), now);
-            }
-            let saved: HashMap<&str, &str> = moves.iter().filter(|((r, _), _)| *r == 0).map(|((_, a), b)| (a.as_str(), b.as_str())).collect();
-            if let Err(e) = replace_file(&root.join(MOVES_FILE), serde_json::to_string_pretty(&saved).unwrap_or_default().as_bytes()) {
-                log::warn!("can't remember the move of {old}: {e}");
-            }
+        let mut moves = self.moves.lock().unwrap();
+        for rel in &docs {
+            let now = format!("{new}{}", &rel[old.len()..]);
+            moved.insert(make_id(0, rel), json!(make_id(0, &now)));
+            moves.insert((0, rel.clone()), now);
         }
-        self.hashes.lock().unwrap().retain(|p, _| !p.starts_with(&from));
-        ok(json!({"project_id": make_id(0, &new), "folder": folder, "documents": moved}))
+        let saved: HashMap<&str, &str> = moves.iter().filter(|((r, _), _)| *r == 0).map(|((_, a), b)| (a.as_str(), b.as_str())).collect();
+        if let Err(e) = replace_file(&root.join(MOVES_FILE), serde_json::to_string_pretty(&saved).unwrap_or_default().as_bytes()) {
+            log::warn!("can't remember the move of {old}: {e}");
+        }
+        drop(moves);
+        self.hashes.lock().unwrap().retain(|p, _| !p.starts_with(from));
+        Ok((new, moved))
     }
 
     fn new_document(&self, pid: &str, name: &str) -> Res {
@@ -1309,10 +1383,24 @@ mod tests {
         let t2 = c.put(&old, None, crate::workspace::Workspace::default().to_json().as_bytes(), &tag).unwrap();
         assert_eq!(c.content(&make_id(0, "CNC/bracket/bracket.json"), None).unwrap().unwrap().1, t2);
         assert!(!r.dir.join("projects/bracket").exists());
+        // folders are renamed, moved and removed (only when empty); their documents keep their ids too
+        let cnc = make_id(0, "CNC");
+        let rn = call(&format!("/api/folder/{cnc}/rename"), json!({"name": "Machining"})).unwrap();
+        assert_eq!(rn["path"], "Machining");
+        assert!(c.content(&old, None).unwrap().is_some(), "moved twice, still found");
+        assert_eq!(call(&format!("/api/folder/{}/move", make_id(0, "Machining")), json!({"folder": "Machining/Fixtures"})).err().as_deref(), Some("400"));
+        assert_eq!(call(&format!("/api/folder/{}/remove", make_id(0, "Machining")), json!({})).err().as_deref(), Some("409"));
+        assert_eq!(call(&format!("/api/folder/{}/rename", make_id(0, "Machining/bracket")), json!({"name": "x"})).err().as_deref(), Some("404"), "a project isn't a folder");
+        call("/api/folders", json!({"name": "Empty"})).unwrap();
+        let mv = call(&format!("/api/folder/{}/move", make_id(0, "Empty")), json!({"folder": "Machining"})).unwrap();
+        assert_eq!(mv["path"], "Machining/Empty");
+        assert!(call(&format!("/api/folder/{}/remove", make_id(0, "Machining/Empty")), json!({})).is_ok());
+        assert!(!r.dir.join("projects/Machining/Empty").exists());
+        let old = make_id(0, "bracket/bracket.json");
         // and after a restart too
         let again = Server::new(vec![r.dir.join("projects")], "t".into(), None);
-        assert!(again.resolve(&old).is_some_and(|p| p.ends_with("CNC/bracket/bracket.json")));
-        assert_eq!(list()["projects"].as_array().unwrap().iter().find(|p| p["name"] == "bracket").unwrap()["folder"], "CNC");
+        assert!(again.resolve(&old).is_some_and(|p| p.ends_with("Machining/bracket/bracket.json")));
+        assert_eq!(list()["projects"].as_array().unwrap().iter().find(|p| p["name"] == "bracket").unwrap()["folder"], "Machining");
     }
 
     #[test]
