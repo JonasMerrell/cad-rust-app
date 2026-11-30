@@ -355,9 +355,72 @@ impl Camera {
     }
 }
 
-/// Read COLMAP's binary model (cameras.bin and images.bin in `dir`). Only pinhole cameras are
-/// supported, which is what `image_undistorter` writes.
-pub fn read_cameras(dir: &std::path::Path) -> Result<Vec<Camera>, String> {
+/// A camera of a COLMAP model, any camera model (the photos' own, with lens distortion, or
+/// the undistorted pinhole).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelCamera {
+    pub id: u32,
+    /// COLMAP's camera model number (0 SIMPLE_PINHOLE, 1 PINHOLE, 4 OPENCV, ...).
+    pub model: u32,
+    pub width: u64,
+    pub height: u64,
+    pub params: Vec<f64>,
+}
+
+/// COLMAP's camera model names, by number.
+pub const CAMERA_MODELS: [&str; 11] =
+    ["SIMPLE_PINHOLE", "PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV", "OPENCV_FISHEYE", "FULL_OPENCV", "FOV", "SIMPLE_RADIAL_FISHEYE", "RADIAL_FISHEYE", "THIN_PRISM_FISHEYE"];
+/// How many parameters each camera model has, by number.
+const CAMERA_PARAMS: [usize; 11] = [3, 4, 4, 5, 8, 8, 12, 5, 4, 5, 12];
+
+impl ModelCamera {
+    pub fn model_name(&self) -> &'static str {
+        CAMERA_MODELS.get(self.model as usize).copied().unwrap_or("UNKNOWN")
+    }
+
+    /// fx, fy, cx, cy, for the pinhole models.
+    pub fn pinhole(&self) -> Option<[f64; 4]> {
+        let p = &self.params;
+        match self.model {
+            0 => Some([p[0], p[0], p[1], p[2]]),
+            1 => Some([p[0], p[1], p[2], p[3]]),
+            _ => None,
+        }
+    }
+}
+
+/// A photo placed in a COLMAP model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelImage {
+    pub id: u32,
+    pub name: String,
+    /// World to camera rotation as a quaternion w, x, y, z.
+    pub q: [f64; 4],
+    pub t: DVec3,
+    pub camera: u32,
+}
+
+impl ModelImage {
+    /// World to camera: `x_cam = r * x + t`.
+    pub fn rotation(&self) -> DMat3 {
+        let [w, x, y, z] = self.q;
+        DMat3::from_cols(
+            DVec3::new(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
+            DVec3::new(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+            DVec3::new(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)),
+        )
+    }
+}
+
+/// A COLMAP model's cameras and placed photos (cameras.bin and images.bin).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Model {
+    pub cameras: Vec<ModelCamera>,
+    pub images: Vec<ModelImage>,
+}
+
+/// Read COLMAP's binary model (cameras.bin and images.bin in `dir`).
+pub fn read_model(dir: &std::path::Path) -> Result<Model, String> {
     let cb = std::fs::read(dir.join("cameras.bin")).map_err(|e| format!("can't read the camera model: {e}"))?;
     let ib = std::fs::read(dir.join("images.bin")).map_err(|e| format!("can't read the photo poses: {e}"))?;
     struct Rd<'a>(&'a [u8], usize);
@@ -377,30 +440,22 @@ pub fn read_cameras(dir: &std::path::Path) -> Result<Vec<Camera>, String> {
             Ok(f64::from_le_bytes(self.take()?))
         }
     }
+    let mut out = Model::default();
     let mut r = Rd(&cb, 0);
-    let mut cams = std::collections::HashMap::new();
     for _ in 0..r.u64()? {
         let id = r.u32()?;
         let model = r.u32()?;
-        let (w, h) = (r.u64()?, r.u64()?);
-        // parameter counts of COLMAP's camera models, by id
-        let np = [3, 4, 4, 5, 8, 8, 12, 5, 4, 5, 12].get(model as usize).copied().ok_or("unknown COLMAP camera model")?;
-        let p: Vec<f64> = (0..np).map(|_| r.f64()).collect::<Result<_, _>>()?;
-        let k = match model {
-            0 => [p[0], p[0], p[1], p[2]],
-            1 => [p[0], p[1], p[2], p[3]],
-            _ => return Err("the photos' camera model has lens distortion: use the undistorted model".into()),
-        };
-        let _ = (w, h);
-        cams.insert(id, k);
+        let (width, height) = (r.u64()?, r.u64()?);
+        let np = CAMERA_PARAMS.get(model as usize).copied().ok_or("unknown COLMAP camera model")?;
+        let params: Vec<f64> = (0..np).map(|_| r.f64()).collect::<Result<_, _>>()?;
+        out.cameras.push(ModelCamera { id, model, width, height, params });
     }
     let mut r = Rd(&ib, 0);
-    let mut out = vec![];
     for _ in 0..r.u64()? {
-        let _id = r.u32()?;
-        let q: Vec<f64> = (0..4).map(|_| r.f64()).collect::<Result<_, _>>()?;
+        let id = r.u32()?;
+        let q = [r.f64()?, r.f64()?, r.f64()?, r.f64()?];
         let t = DVec3::new(r.f64()?, r.f64()?, r.f64()?);
-        let cam = r.u32()?;
+        let camera = r.u32()?;
         let mut name = vec![];
         loop {
             let [c] = r.take::<1>()?;
@@ -409,18 +464,60 @@ pub fn read_cameras(dir: &std::path::Path) -> Result<Vec<Camera>, String> {
             }
             name.push(c);
         }
+        // the 2D points: x, y and the 3D point's id
         let n = r.u64()? as usize;
         r.1 += n * 24;
-        let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
-        let rot = DMat3::from_cols(
-            DVec3::new(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
-            DVec3::new(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
-            DVec3::new(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)),
-        );
-        let k = *cams.get(&cam).ok_or("a photo names a camera the model doesn't have")?;
-        out.push(Camera { name: String::from_utf8_lossy(&name).into_owned(), r: rot, t, k });
+        out.images.push(ModelImage { id, name: String::from_utf8_lossy(&name).into_owned(), q, t, camera });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.images.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Write a COLMAP binary model (no 2D or 3D points): for tests made from synthetic cameras.
+#[cfg(test)]
+pub fn write_model(dir: &std::path::Path, m: &Model) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut c = vec![];
+    c.extend((m.cameras.len() as u64).to_le_bytes());
+    for k in &m.cameras {
+        c.extend(k.id.to_le_bytes());
+        c.extend(k.model.to_le_bytes());
+        c.extend(k.width.to_le_bytes());
+        c.extend(k.height.to_le_bytes());
+        for p in &k.params {
+            c.extend(p.to_le_bytes());
+        }
+    }
+    std::fs::write(dir.join("cameras.bin"), c).unwrap();
+    let mut b = vec![];
+    b.extend((m.images.len() as u64).to_le_bytes());
+    for i in &m.images {
+        b.extend(i.id.to_le_bytes());
+        for q in i.q {
+            b.extend(q.to_le_bytes());
+        }
+        for t in [i.t.x, i.t.y, i.t.z] {
+            b.extend(t.to_le_bytes());
+        }
+        b.extend(i.camera.to_le_bytes());
+        b.extend(i.name.as_bytes());
+        b.push(0);
+        b.extend(0u64.to_le_bytes());
+    }
+    std::fs::write(dir.join("images.bin"), b).unwrap();
+    std::fs::write(dir.join("points3D.bin"), 0u64.to_le_bytes()).unwrap();
+}
+
+/// Read COLMAP's binary model (cameras.bin and images.bin in `dir`). Only pinhole cameras are
+/// supported, which is what `image_undistorter` writes.
+pub fn read_cameras(dir: &std::path::Path) -> Result<Vec<Camera>, String> {
+    let m = read_model(dir)?;
+    let mut out = vec![];
+    for i in &m.images {
+        let cam = m.cameras.iter().find(|c| c.id == i.camera).ok_or("a photo names a camera the model doesn't have")?;
+        let k = cam.pinhole().ok_or("the photos' camera model has lens distortion: use the undistorted model")?;
+        out.push(Camera { name: i.name.clone(), r: i.rotation(), t: i.t, k });
+    }
     Ok(out)
 }
 
@@ -616,6 +713,8 @@ pub struct Cleaned {
     pub table: Option<Plane>,
     /// Millimetres per model unit, from the reference block when it was found.
     pub scale: Option<f64>,
+    /// How the mesh was stood on XY: `x_new = rotation * (x - origin)` (None: left as it was).
+    pub frame: Option<(DMat3, DVec3)>,
     pub notes: Vec<String>,
 }
 
@@ -756,6 +855,7 @@ pub fn clean(m: &Mesh, c: &Cleanup, cams: &[(DVec3, DVec3)]) -> Cleaned {
     }
     let mut mesh = m.clone();
     let mut scale = None;
+    let mut frame = None;
     // the table's own frame (z up from the table)
     let r0 = table.map(|pl| {
         let z = pl.n;
@@ -878,7 +978,9 @@ pub fn clean(m: &Mesh, c: &Cleanup, cams: &[(DVec3, DVec3)]) -> Cleaned {
         let pm = mesh.transformed(r, DVec3::ZERO);
         let (lo, hi) = pm.bbox();
         let mid = (lo + hi) / 2.0;
-        mesh = mesh.transformed(r, r.transpose() * DVec3::new(mid.x, mid.y, pl.d));
+        let origin = r.transpose() * DVec3::new(mid.x, mid.y, pl.d);
+        mesh = mesh.transformed(r, origin);
+        frame = Some((r, origin));
         notes.push("stood the part on XY".into());
     }
     if c.triangles > 0 && mesh.t.len() > c.triangles {
@@ -886,7 +988,7 @@ pub fn clean(m: &Mesh, c: &Cleanup, cams: &[(DVec3, DVec3)]) -> Cleaned {
         mesh = decimate(&mesh, c.triangles);
         notes.push(format!("thinned {before} triangles to {}", mesh.t.len()));
     }
-    Cleaned { mesh, table, scale, notes }
+    Cleaned { mesh, table, scale, frame, notes }
 }
 
 // ------------------------------------------------------------------ scale

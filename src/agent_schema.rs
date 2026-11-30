@@ -312,6 +312,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
             json!({"type": "object", "description": "a reference block beside the part", "properties": {"reference": json!({"type": "array", "items": {"type": "number"}, "description": "its sizes in mm [a, b, c], or [d] for a ball"})}, "required": ["reference"], "additionalProperties": false}),
             json!({"type": "object", "description": "two marks on an undistorted photo", "properties": {"photo": t("string", "photo file name"), "a": xy("first mark, pixels"), "b": xy("second mark, pixels"), "mm": t("number", "distance between the marks, mm")}, "required": ["photo", "a", "b", "mm"], "additionalProperties": false})
         ], "description": "how to scale the mesh (default: the capture session's reference block, else unscaled)"}),
+        ("scan_photos", "dense_size") => json!({"type": "integer", "minimum": 400, "maximum": 10000, "description": "longest side of the photos the depth maps are made from, in pixels (default from quality: fast 1200, normal 2000, high 3200); the dense step's time grows with its square"}),
         ("scan_photos", "name") => t("string", "feature name (default Scan <folder>)"),
         ("import_file", "path") => t("string", "file to import (.step, .stp, .x_t Parasolid, .iges, .igs, .stl, .obj, .dxf, .svg); relative paths are also looked for next to a `run` script"),
         ("import_file", "scale") => json!({"type": ["number", "string"], "exclusiveMinimum": 0, "description": "scale factor, e.g. 25.4 for a file in inches (default 1)"}),
