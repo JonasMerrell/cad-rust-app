@@ -285,6 +285,48 @@ fn shared_simulation_still_catches_an_edited_program() {
     assert!(!b[7]["result"]["problems"].as_array().unwrap().is_empty(), "{}", b[7]);
 }
 
+/// The high-detail simulation: a block contoured to size with its top left on reads the walls on size and the
+/// top's stock to the micrometre, and a box looks closer.
+#[test]
+fn detail_simulation_measures_what_is_left() {
+    let dir = scratch("hd-sim");
+    let script = dir.join("hd.json");
+    std::fs::write(
+        &script,
+        json!([
+            {"tool": "create_sketch", "args": {"plane": "top"}},
+            {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [40, 30]}]}},
+            {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 10}}},
+            {"tool": "create_cam", "args": {"stock": {"side": 3, "top": 0.25}}},
+            {"tool": "cam_tool", "args": {"cam": 0, "kind": "flat", "diameter": 6, "number": 1}},
+            {"tool": "cam_op", "args": {"cam": 0, "kind": "contour", "tool": 1}},
+            {"tool": "simulate_cam", "args": {"cam": 0, "detail": {}, "path": "hd.png"}},
+            {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"box": {"min": [0, 0, -12], "max": [6, 6, 0]}, "colour": "operation"}}},
+            {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"cel": 0.1}}}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let o = Command::new(exe()).arg("run").arg(&script).current_dir(&dir).output().unwrap();
+    let out: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let whole = &out[6]["result"];
+    // the top: 0.25 left on; the walls: cut to size, nothing cut in
+    let left = whole["most_stock_left"]["um"].as_f64().unwrap();
+    assert!((left - 250.0).abs() < 0.5, "{whole}");
+    assert!(whole["largest_gouge"].is_null() || whole["largest_gouge"]["um"].as_f64().unwrap() < 1.0, "{whole}");
+    let walls = whole["faces"].as_array().unwrap().iter().filter(|f| f["normal"][2].as_f64().unwrap().abs() < 0.1).count();
+    assert_eq!(walls, 4, "{whole}");
+    for f in whole["faces"].as_array().unwrap().iter().filter(|f| f["normal"][2].as_f64().unwrap().abs() < 0.1) {
+        assert!(f["max_um"].as_f64().unwrap() < 1.0 && f["min_um"].as_f64().unwrap() > -1.0, "{f}");
+    }
+    assert!(dir.join("hd.png").exists());
+    // the box: finer
+    let close = &out[7]["result"];
+    assert!(close["cell_mm"].as_f64().unwrap() < whole["cell_mm"].as_f64().unwrap() / 3.0, "{close}");
+    // a misspelt key is an error
+    assert!(out[8]["error"].as_str().unwrap().contains("cell"), "{}", out[8]);
+}
+
 /// A Rhai script builds a feature tree, not baked solids: the saved document has the variables,
 /// dimensioned sketches and features, and changing a variable resizes the part when it reopens.
 #[test]
