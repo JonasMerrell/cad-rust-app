@@ -3593,6 +3593,16 @@ mod tests {
                 assert_eq!(g.matches("FIND_STOCK").count(), 1, "one request for both: {g}");
                 assert!(!g.contains("G31"), "{g}");
                 assert!(!g[..cutter].contains("M3"), "no spindle with the probe in: {g}");
+                // X from one face of the stock, set on either probe
+                p.ops.iter_mut().filter(|o| o.kind == OpKind::Probe).last().unwrap().probing.as_mut().unwrap().x_face = -1.0;
+                let g = crate::cam_post::gcode_noted(&p, &paths, origin, top + c.clearance, None, Some(stock));
+                assert!(g.contains(&want.replace(")", " XFACE=-1)")), "{g}");
+                // the fixed jaw wins over it
+                p.ops.iter_mut().filter(|o| o.kind == OpKind::Probe).last().unwrap().probing.as_mut().unwrap().jaw_x = -1.0;
+                p.ops.iter_mut().filter(|o| o.kind == OpKind::Probe).last().unwrap().probing.as_mut().unwrap().jaw_z = 2.5;
+                let g = crate::cam_post::gcode_noted(&p, &paths, origin, top + c.clearance, None, Some(stock));
+                assert!(g.contains(&want.replace(")", " JAWX=-1 JAWZ=2.5)")) && !g.contains("XFACE"), "{g}");
+                p.ops.iter_mut().filter(|o| o.kind == OpKind::Probe).last().unwrap().probing.as_mut().unwrap().x_face = 0.0;
                 // X from the fixed jaw, set on either probe
                 p.ops.iter_mut().filter(|o| o.kind == OpKind::Probe).last().unwrap().probing.as_mut().unwrap().jaw_x = -1.0;
                 p.ops.iter_mut().filter(|o| o.kind == OpKind::Probe).last().unwrap().probing.as_mut().unwrap().jaw_z = 2.5;
