@@ -52,6 +52,25 @@ it, and the time line shows the operations, the time and the move. Playback is a
 height map), so it doesn't show undercuts, which the result does. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
 comes from cdn.jsdelivr.net.
 
+## In the editor
+
+The Manufacture tab's **High detail** button (next to *Simulate*; also in the command palette) shows the same
+result in the view, for the open setup and the setups it follows. It runs in the background once the
+toolpaths are made, and again when the setup changes (the last result stays up while the new one runs).
+The card at the right has:
+
+- *Finish*, *Deviation* and *Operation* colourings; for deviation a slider for the µm at full colour and the
+  colour key, for operations the key of every operation in the chain.
+- *Up to*: a slider over this setup's operations, to see the part before or after any of them.
+- *Zoom box…*: drag a rectangle over the view and the simulation runs again in that region (through its whole
+  depth) at a finer grid, about 2 million triangles over the box, so a 5 mm corner comes out at 10–15 µm.
+  *Whole part* goes back.
+- Clicking the surface reads it: the deviation in µm, the operation that cut it and the spot in work
+  coordinates.
+- The largest cut-in, the most stock left, the share of the design within 10 and 50 µm, and the worst faces;
+  clicking one goes there and marks it.
+- *Save as web page…* writes the page described above, with the colouring and range picked.
+
 ## How it works
 
 Each setup cuts along its own spindle axis. Over a grid in that setup's frame (`cam_hd::envelope_cpu`)

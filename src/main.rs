@@ -31,6 +31,7 @@ mod cam_cutting;
 mod cam_hd;
 mod cam_hd_mesh;
 mod cam_hd_dev;
+mod cam_hd_ui;
 mod cam_sim;
 mod cam_sim_cache;
 mod cam_sim_saves;

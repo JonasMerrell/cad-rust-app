@@ -16,7 +16,7 @@ use i_overlay::mesh::float::outline::offset::OutlineOffset;
 use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::cam::{Cam, OpKind, Operation, Origin, Side, Tool, ToolKind, METRIC_COARSE};
+use crate::cam::{Cam, METRIC_COARSE, OpKind, Operation, Origin, Side, Tool, ToolKind};
 use crate::cam_sim::Sim;
 use crate::cam_stock::StockMap;
 
@@ -797,7 +797,8 @@ impl<'a> Pb<'a> {
                 let l = loops.remove(j);
                 self.cut_loop(&l, z, z_from, 0.0, None, None);
             }
-            let mut lv = crate::cam_3d::Level { pb: &mut *self, z, z_from, r, step, feed, fast: feed, climb, helix: 0.4 * 2.0 * r, slack: 0.0, blocking: Default::default(), hop: None };
+            let mut lv =
+                crate::cam_3d::Level { pb: &mut *self, z, z_from, r, step, feed, fast: feed, climb, helix: 0.4 * 2.0 * r, slack: 0.0, blocking: Default::default(), hop: None };
             lv.clear(&region, &mat, &core);
         }
     }
@@ -971,7 +972,6 @@ pub fn power_budget(cam: &Cam, op: &Operation, tool: &Tool) -> Option<(f64, f64)
     Some((target.min(cap), cap))
 }
 
-
 /// Feeds set from the simulated cut (`cam_feed_schedule`): the power budget's cap (`power_target`) and the
 /// feed schedule (`feed_schedule`).
 pub fn limit_feeds(cam: &Cam, part: &Part, stock_in: Option<&StockMap>, paths: Vec<Toolpath>) -> Vec<Toolpath> {
@@ -1073,7 +1073,7 @@ fn memo_stock(key: u64) -> Option<StockMap> {
 
 fn evict<V>(map: &mut HashMap<u64, (u64, V)>, keep: usize) {
     while map.len() > keep {
-        let Some(k) = map.iter().min_by_key(|e| e.1 .0).map(|e| *e.0) else { break };
+        let Some(k) = map.iter().min_by_key(|e| e.1.0).map(|e| *e.0) else { break };
         map.remove(&k);
     }
 }
@@ -1287,7 +1287,12 @@ fn machine_checks(cam: &Cam, ctx: &Ctx, paths: &mut [Toolpath]) {
             }
         }
         if let Some(other) = cam.tools.iter().find(|t| t.number == tool.number && t.id != tool.id) {
-            tp.warnings.push(format!("T{} is also the number of {}: the machine can't tell them apart (tool change and length offset H{})", tool.number, other.describe(), tool.number));
+            tp.warnings.push(format!(
+                "T{} is also the number of {}: the machine can't tell them apart (tool change and length offset H{})",
+                tool.number,
+                other.describe(),
+                tool.number
+            ));
         }
         if let Some(e) = tap_danger(cam, tool) {
             tp.warnings.push(e);
@@ -1380,7 +1385,11 @@ pub fn hints(cam: &Cam, part: &Part, paths: &[Toolpath]) -> Vec<String> {
         if op.kind == OpKind::Adaptive && !op.chip_thinning {
             let k = crate::cam::chip_thinning(stepover(op, t) / t.diameter.max(1e-9));
             if k > 1.05 {
-                v.push(format!("{} takes a {}% cut: with chip_thinning on its feed would rise ×{k:.2} for the same chip load", op.name, (stepover(op, t) / t.diameter * 100.0).round()));
+                v.push(format!(
+                    "{} takes a {}% cut: with chip_thinning on its feed would rise ×{k:.2} for the same chip load",
+                    op.name,
+                    (stepover(op, t) / t.diameter * 100.0).round()
+                ));
             }
         }
     }
@@ -1441,26 +1450,35 @@ pub fn link_setups(cams: &mut [Cam], ci: usize, input: &PartInput) -> Result<Opt
 /// later one removes, e.g. a carrier or lugs op 1 leaves on and op 2 machines off. Its stock box and what it
 /// leaves come from its own parts, and the box is carried in part coordinates, so a later setup that picks fewer
 /// bodies still gets the earlier one's stock where it really is.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn link_setups_each(cams: &mut [Cam], ci: usize, input_of: &dyn Fn(usize) -> PartInput) -> Result<Option<StockMap>, String> {
+    link_setups_built(cams, ci, input_of).map(|(s, _)| s)
+}
+
+/// `link_setups_each`, also giving each setup `ci` follows as it was built (the setup with its stock box
+/// set, its parts set up and its toolpaths), first to last: the high-detail simulation sweeps them all.
+pub fn link_setups_built(cams: &mut [Cam], ci: usize, input_of: &dyn Fn(usize) -> PartInput) -> Result<(Option<StockMap>, Vec<(Cam, Part, Vec<Toolpath>)>), String> {
     let chain = setup_chain(cams, ci)?;
     if chain.is_empty() {
         cams[ci].stock.carried = None;
-        return Ok(None);
+        return Ok((None, vec![]));
     }
     let mut order = chain.clone();
     order.push(ci);
     cams[order[0]].stock.carried = None;
     let mut stock: Option<StockMap> = None;
+    let mut built = vec![];
     for w in order.windows(2) {
         let (a, b) = (w[0], w[1]);
         let pa = Part::from_input(&input_of(a), &cams[a]);
         let (lo, hi) = stock_box(&cams[a], &pa);
         let (p, q) = (pa.to_part(lo), pa.to_part(hi));
         cams[b].stock.carried = Some([p.min(q).to_array(), p.max(q).to_array()]);
-        let (_, left) = generate_with_stock(&cams[a], &pa, stock.as_ref());
+        let (paths, left) = generate_with_stock(&cams[a], &pa, stock.as_ref());
         stock = Some(left.reorient(pa.rot, setup_matrix(&cams[b])));
+        built.push((cams[a].clone(), pa, paths));
     }
-    Ok(stock)
+    Ok((stock, built))
 }
 
 pub fn op_path(ctx: &Ctx, op: &Operation) -> Toolpath {
@@ -1843,39 +1861,39 @@ fn contour(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
             laps.push(collect(&path));
         }
         for mut loops in laps {
-        while !loops.is_empty() {
-            let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
-            let j = (0..loops.len())
-                .min_by(|a, b| {
-                    let da = loops[*a].iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
-                    let db = loops[*b].iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
-                    da.partial_cmp(&db).unwrap()
-                })
-                .unwrap();
-            let l = loops.remove(j);
-            if slot {
-                // enter from the side: plunge clear of the part, feed in, cut, feed out (in a small hole as
-                // close to the wall as the head goes by)
-                let s = DVec2::from(l[0]);
-                let lead = [r + 1.0, r + 0.3, r + 0.05].into_iter().find_map(|gap| {
-                    let clear_path = offset(&sh, gap);
-                    flat(&clear_path).iter().flat_map(|c| c.iter()).map(|q| DVec2::from(*q)).min_by(|a, b| a.distance_squared(s).partial_cmp(&b.distance_squared(s)).unwrap())
-                });
-                if lead.is_none() {
-                    tp.warnings.push(format!("the Ø{} head can't get down beside a wall here (a hole too small for it): skipped", crate::cam::fmt_mm(t.diameter)));
+            while !loops.is_empty() {
+                let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
+                let j = (0..loops.len())
+                    .min_by(|a, b| {
+                        let da = loops[*a].iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
+                        let db = loops[*b].iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min);
+                        da.partial_cmp(&db).unwrap()
+                    })
+                    .unwrap();
+                let l = loops.remove(j);
+                if slot {
+                    // enter from the side: plunge clear of the part, feed in, cut, feed out (in a small hole as
+                    // close to the wall as the head goes by)
+                    let s = DVec2::from(l[0]);
+                    let lead = [r + 1.0, r + 0.3, r + 0.05].into_iter().find_map(|gap| {
+                        let clear_path = offset(&sh, gap);
+                        flat(&clear_path).iter().flat_map(|c| c.iter()).map(|q| DVec2::from(*q)).min_by(|a, b| a.distance_squared(s).partial_cmp(&b.distance_squared(s)).unwrap())
+                    });
+                    if lead.is_none() {
+                        tp.warnings.push(format!("the Ø{} head can't get down beside a wall here (a hole too small for it): skipped", crate::cam::fmt_mm(t.diameter)));
+                    }
+                    if let Some(lead) = lead {
+                        pb.approach(lead.x, lead.y, top);
+                        pb.cut(DVec3::new(lead.x, lead.y, z), pb.plunge);
+                        pb.cut(DVec3::new(s.x, s.y, z), pb.feed);
+                        pb.cut_loop(&l, z, z, 0.01, None, None);
+                        pb.cut(DVec3::new(lead.x, lead.y, z), pb.feed);
+                        pb.up();
+                    }
+                } else if !lead_loop(pb, &l, z, z_prev, &offset(&sh, r * 0.98), seam, tabs, Some((&wall_left, limit))) {
+                    pb.cut_loop(&l, z, z_prev, 0.05, None, tabs);
                 }
-                if let Some(lead) = lead {
-                    pb.approach(lead.x, lead.y, top);
-                    pb.cut(DVec3::new(lead.x, lead.y, z), pb.plunge);
-                    pb.cut(DVec3::new(s.x, s.y, z), pb.feed);
-                    pb.cut_loop(&l, z, z, 0.01, None, None);
-                    pb.cut(DVec3::new(lead.x, lead.y, z), pb.feed);
-                    pb.up();
-                }
-            } else if !lead_loop(pb, &l, z, z_prev, &offset(&sh, r * 0.98), seam, tabs, Some((&wall_left, limit))) {
-                pb.cut_loop(&l, z, z_prev, 0.05, None, tabs);
             }
-        }
         }
         // how much the moves of this level really take, on the material that was there
         if !material.is_empty() {
@@ -1927,11 +1945,7 @@ fn outer_pass(pb: &mut Pb, pass: &crate::cam_contour::Pass, sh: &Shapes, materia
             .min_by(|a, b| {
                 let d = |k: usize| {
                     let s = &segs[k];
-                    if s.closed {
-                        s.pts.iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min)
-                    } else {
-                        DVec2::from(s.pts[0]).distance_squared(here)
-                    }
+                    if s.closed { s.pts.iter().map(|q| DVec2::from(*q).distance_squared(here)).fold(f64::INFINITY, f64::min) } else { DVec2::from(s.pts[0]).distance_squared(here) }
                 };
                 d(*a).total_cmp(&d(*b))
             })
@@ -1985,7 +1999,9 @@ fn lead_loop(pb: &mut Pb, l: &[P2], z: f64, z_from: f64, keep_out: &Shapes, seam
         // the longest straight sides first; ties (a regular polygon, an arc's chords) nearest the tool
         None => {
             let here = pb.pos.map(|p| p.truncate()).unwrap_or(DVec2::ZERO);
-            starts.sort_by(|a, b| (side_len(*b) * 100.0).round().total_cmp(&(side_len(*a) * 100.0).round()).then(mid(*a).distance_squared(here).total_cmp(&mid(*b).distance_squared(here))));
+            starts.sort_by(|a, b| {
+                (side_len(*b) * 100.0).round().total_cmp(&(side_len(*a) * 100.0).round()).then(mid(*a).distance_squared(here).total_cmp(&mid(*b).distance_squared(here)))
+            });
         }
     }
     let r = pb.tool.radius();
@@ -2144,9 +2160,19 @@ fn chamfer(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
                 }
                 let (cut, clear, at) = check(&l);
                 if diag {
-                    eprintln!("chamfer {}: loop of {} points near ({:.2}, {:.2}): cone past the chamfer {:.3} mm at ({:.2}, {:.2}), tip {:.2} mm over what is under it", op.name, l.len(), l[0][0] - ctx.origin.x, l[0][1] - ctx.origin.y, cut, at.x - ctx.origin.x, at.y - ctx.origin.y, clear);
+                    eprintln!(
+                        "chamfer {}: loop of {} points near ({:.2}, {:.2}): cone past the chamfer {:.3} mm at ({:.2}, {:.2}), tip {:.2} mm over what is under it",
+                        op.name,
+                        l.len(),
+                        l[0][0] - ctx.origin.x,
+                        l[0][1] - ctx.origin.y,
+                        cut,
+                        at.x - ctx.origin.x,
+                        at.y - ctx.origin.y,
+                        clear
+                    );
                 }
-                                if cut > CHAMFER_GOUGE {
+                if cut > CHAMFER_GOUGE {
                     tp.warnings.push(format!(
                         "left out the edge near X{} Y{}: the face beside it is shallower than the chamfer mill's cone, which would cut {} mm into it; break that edge with a ball instead",
                         crate::cam::fmt_mm(at.x - ctx.origin.x), crate::cam::fmt_mm(at.y - ctx.origin.y), crate::cam::fmt_mm(cut)
@@ -3224,9 +3250,7 @@ mod tests {
         // the first cut: ramp down back and forth along the lead-in (no straight plunge into the stock), then a
         // quarter circle of radius 3 at depth arriving 0.03 outside the wall offset (3 mm in): the lap before the
         // light last one
-        let i = (1..pts.len() - 13)
-            .find(|&i| pts[i].truncate().distance(pts[0].truncate()) < 1e-9 && pts[i + 1..i + 13].iter().all(|p| (p.z - pts[i].z).abs() < 1e-9))
-            .unwrap();
+        let i = (1..pts.len() - 13).find(|&i| pts[i].truncate().distance(pts[0].truncate()) < 1e-9 && pts[i + 1..i + 13].iter().all(|p| (p.z - pts[i].z).abs() < 1e-9)).unwrap();
         assert!(pts[i].z < pts[0].z - 1.0);
         assert!(pts[..=i].windows(2).all(|w| w[0].z - w[1].z <= 0.5 * w[0].truncate().distance(w[1].truncate()) + 1e-9), "plunges");
         let lead: Vec<DVec3> = pts[i..i + 13].to_vec();
@@ -3476,10 +3500,13 @@ mod tests {
             .iter()
             .flat_map(|tp| {
                 let mut prev = DVec3::new(0.0, 0.0, zc + 10.0);
-                tp.moves.iter().map(move |m| {
-                    prev = m.end(prev);
-                    prev
-                }).collect::<Vec<_>>()
+                tp.moves
+                    .iter()
+                    .map(move |m| {
+                        prev = m.end(prev);
+                        prev
+                    })
+                    .collect::<Vec<_>>()
             })
             .filter(|q| q.x > lo.x - 4.0 + 1e-6 && q.x < hi.x + 4.0 - 1e-6 && q.y > lo.y - 4.0 + 1e-6 && q.y < hi.y + 4.0 - 1e-6)
             .map(|q| q.z)
@@ -3531,7 +3558,10 @@ mod tests {
                 p.rcnc.stock_note = "26.6 x 101 x 12.34 6061 (measured)".into();
                 let g = crate::cam_post::gcode(&p, &paths, origin, top + c.clearance);
                 let head: Vec<&str> = g.lines().take(4).collect();
-                assert!(head[1] == "(STOCK 26.6 x 101 x 12.34 6061 [measured])" && head[2].starts_with("(RCNC REQUIRE_GUARD:") && head[3].starts_with("(RCNC RECORD_AUDIO:"), "{g}");
+                assert!(
+                    head[1] == "(STOCK 26.6 x 101 x 12.34 6061 [measured])" && head[2].starts_with("(RCNC REQUIRE_GUARD:") && head[3].starts_with("(RCNC RECORD_AUDIO:"),
+                    "{g}"
+                );
                 // only rcnc writes them
                 let mut m = p.clone();
                 m.post = "mach3".into();
@@ -3901,11 +3931,7 @@ mod tests {
         let mut tris = vec![];
         let z = |x: f64, y: f64| {
             let rho = (x - 30.0).hypot(y - 20.0);
-            if rho < 8.0 {
-                10.0 - (8.0 - rho) * 25f64.to_radians().tan()
-            } else {
-                10.0
-            }
+            if rho < 8.0 { 10.0 - (8.0 - rho) * 25f64.to_radians().tan() } else { 10.0 }
         };
         let n = 0.25;
         for j in 0..(40.0 / n) as i32 {

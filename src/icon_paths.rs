@@ -172,6 +172,7 @@ pub const ICONS: &[(&str, &str)] = &[
     ("camSim", "M7 4l13 8-13 8z"),
     ("camGcode", "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"),
     ("camSheet", "M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 15h7M9 18h4"),
+    ("camHd", "M2 19c2-3 3.5-3 5 0s3 3 4.5 0M14 3a5 5 0 1 0 0 10a5 5 0 1 0 0-10M17.5 12l4 4M11 8c1-1.5 2-1.5 3 0s2 1.5 3 0"),
     ("camWebSim", "M3 5h18v14H3zM3 9h18M6 7h.01M10 12v5l4.5-2.5z"),
     ("camAdaptive", "M3 20h18M4 16a3 3 0 1 1 4 0a3 3 0 1 1 4 0a3 3 0 1 1 4 0a3 3 0 1 1 4 0M10 3h4v7h-4z"),
     ("camParallel", "M3 18c3-6 6-9 9-9s6 3 9 9M5 4v10M9 4v6M13 4v5M17 4v7M21 4v12"),

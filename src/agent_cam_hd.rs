@@ -65,12 +65,12 @@ pub struct Detail {
     pub rot: glam::DMat3,
     pub summary: Value,
     /// The operation of each move's toolpath, by global move index.
-    pub op_of: Box<dyn Fn(u32) -> Option<u64>>,
+    pub op_of: Box<dyn Fn(u32) -> Option<u64> + Send + Sync>,
     /// The work zero in setup coordinates (work = rot · part − origin).
     pub origin: DVec3,
     /// "operation (setup)" of every operation in the chain, and each move's index into it.
     pub labels: Vec<String>,
-    pub label_of: Box<dyn Fn(u32) -> Option<usize>>,
+    pub label_of: Box<dyn Fn(u32) -> Option<usize> + Send + Sync>,
     /// The job, the box (part coordinates), its spacing and the moves simulated, for playback.
     pub job: Job,
     pub lo: DVec3,
@@ -96,146 +96,165 @@ impl Session {
             built.push((self.ws.cams[k].clone(), part, paths));
         }
         let t_build = t0.elapsed().as_secs_f64();
-        let setups: Vec<(&crate::cam::Cam, &Part, &[crate::cam_paths::Toolpath])> = built.iter().map(|(c, p, t)| (c, p, t.as_slice())).collect();
-        let job = Job::new(&setups);
-        let (c, part, _) = built.last().unwrap();
-        let rot = part.rot;
-        let o = cam_paths::work_origin(c, part);
-        // the box in part coordinates
-        let (lo, hi) = match ask.bx {
-            Some((a, z)) => {
-                let (mut l, mut h) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
-                for k in 0..8 {
-                    let p = DVec3::new([a.x, z.x][k & 1], [a.y, z.y][(k >> 1) & 1], [a.z, z.z][(k >> 2) & 1]) + o;
-                    let q = part.to_part(p);
-                    l = l.min(q);
-                    h = h.max(q);
-                }
-                (l.max(job.stock.0), h.min(job.stock.1))
-            }
-            None => job.stock,
-        };
-        if !(hi.x > lo.x && hi.y > lo.y && hi.z > lo.z) {
-            return Err("detail.box is outside the stock".into());
-        }
-        let cell = ask.cell.unwrap_or_else(|| auto_cell(lo, hi, ask.target));
-        // the grid can't have more than ~2.5e9 points in the box
-        let e = (hi - lo) / cell;
-        if e.x * e.y * e.z > 2.5e9 && ask.cell.is_some() {
-            return Err(format!(
-                "detail.cell {cell} mm over that box is too fine: give a smaller box or a larger cell (about {} mm)",
-                round(((hi - lo).x * (hi - lo).y * (hi - lo).z / 2.5e9).cbrt())
-            ));
-        }
-        // up to the start of an operation of the last setup
-        let upto = match ask.upto_op {
-            Some(op) => {
-                let s = job.setups.last().unwrap();
-                let k = s.segs.iter().position(|g| s.path_ops[g.path as usize] == op).ok_or_else(|| format!("detail.upto_operation: no moves of operation {op} in {}", c.name))?;
-                s.first + k as u32
-            }
-            None => job.total(),
-        };
-        let t1 = std::time::Instant::now();
-        let field = Field::new(&job, upto, lo, hi, cell);
-        let t_env = t1.elapsed().as_secs_f64();
-        let t2 = std::time::Instant::now();
-        let mesh = crate::cam_hd_mesh::surface(&field, lo, hi, cell);
-        let t_mesh = t2.elapsed().as_secs_f64();
-        // the design: the bodies this setup machines
-        let t3 = std::time::Instant::now();
-        let studio = c.studio;
+        let studio = self.ws.cams[ci].studio;
         let sel = crate::cam_jaws::input_bodies(&self.ws.cams, ci);
         let doc = self.studio_doc(studio);
-        let hidden: Vec<bool> = self.bodies(studio).iter().map(|b| doc.and_then(|d| d.parts.get(&crate::doc::body_key(b.id))).map(|p| p.hidden).unwrap_or(false)).collect();
-        let bodies: Vec<&crate::kernel::BodyMesh> =
-            self.bodies(studio).iter().zip(&hidden).filter(|(b, h)| if sel.is_empty() { !**h } else { sel.contains(&b.id) }).map(|(b, _)| b).collect();
-        let pref = PartRef::new(&bodies);
-        let spacing = ask.spacing.unwrap_or((cell * 2.0).max(0.02));
-        let faces = crate::cam_hd_dev::faces_in(&field, &pref, spacing, 400_000, (lo, hi));
-        let t_dev = t3.elapsed().as_secs_f64();
-        let w = |p: DVec3| {
-            let q = rot * p - o;
-            [round(q.x), round(q.y), round(q.z)]
-        };
-        let um = |x: f64| (x * 1e4).round() / 10.0;
-        // faces too small for a few samples (a faceted model's) don't make the list
-        let mut rows: Vec<&crate::cam_hd_dev::FaceDev> = faces.iter().filter(|f| f.samples + f.beyond >= 5 || f.intended < 0.0).collect();
-        let worst_gouge = rows.iter().filter(|f| f.samples > 0).min_by(|a, b| a.min.total_cmp(&b.min)).copied();
-        let most_left = rows.iter().filter(|f| f.samples > 0).max_by(|a, b| a.max.total_cmp(&b.max)).copied();
-        rows.sort_by(|a, b| (b.max - b.min.min(0.0) * 4.0).total_cmp(&(a.max - a.min.min(0.0) * 4.0)));
-        let face_json = |f: &crate::cam_hd_dev::FaceDev| {
-            let rf = &pref.faces[f.face as usize];
-            let n = rot * rf.normal;
-            json!({"body": rf.body, "face": rf.index, "kind": rf.surf.key(), "area_mm2": round(rf.area), "center": w(rf.center), "normal": [round(n.x), round(n.y), round(n.z)],
+        let bodies = design_bodies(self.bodies(studio), doc, &sel);
+        detail_of(&built, &bodies, ask, t_build)
+    }
+}
+
+/// The bodies a setup machines, as the design to compare with: those it picks, or every part not hidden.
+pub fn design_bodies<'a>(bodies: &'a [crate::kernel::BodyMesh], doc: Option<&crate::doc::Document>, sel: &[crate::doc::BodyId]) -> Vec<&'a crate::kernel::BodyMesh> {
+    bodies
+        .iter()
+        .filter(|b| {
+            let hidden = doc.and_then(|d| d.parts.get(&crate::doc::body_key(b.id))).map(|p| p.hidden).unwrap_or(false);
+            if sel.is_empty() { !hidden } else { sel.contains(&b.id) }
+        })
+        .collect()
+}
+
+/// The high-detail run of a chain of built setups (each with its parts set up and toolpaths, first to last),
+/// against the design `bodies`. `t_build` is the time the builds took, for the summary.
+pub fn detail_of(built: &[(crate::cam::Cam, Part, Vec<crate::cam_paths::Toolpath>)], bodies: &[&crate::kernel::BodyMesh], ask: &Ask, t_build: f64) -> R<Detail> {
+    let t0 = std::time::Instant::now();
+    if built.is_empty() {
+        return Err("no setups to simulate".into());
+    }
+    let setups: Vec<(&crate::cam::Cam, &Part, &[crate::cam_paths::Toolpath])> = built.iter().map(|(c, p, t)| (c, p, t.as_slice())).collect();
+    let job = Job::new(&setups);
+    let (c, part, _) = built.last().unwrap();
+    let rot = part.rot;
+    let o = cam_paths::work_origin(c, part);
+    // the box in part coordinates
+    let (lo, hi) = match ask.bx {
+        Some((a, z)) => {
+            let (mut l, mut h) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+            for k in 0..8 {
+                let p = DVec3::new([a.x, z.x][k & 1], [a.y, z.y][(k >> 1) & 1], [a.z, z.z][(k >> 2) & 1]) + o;
+                let q = part.to_part(p);
+                l = l.min(q);
+                h = h.max(q);
+            }
+            (l.max(job.stock.0), h.min(job.stock.1))
+        }
+        None => job.stock,
+    };
+    if !(hi.x > lo.x && hi.y > lo.y && hi.z > lo.z) {
+        return Err("detail.box is outside the stock".into());
+    }
+    let cell = ask.cell.unwrap_or_else(|| auto_cell(lo, hi, ask.target));
+    // the grid can't have more than ~2.5e9 points in the box
+    let e = (hi - lo) / cell;
+    if e.x * e.y * e.z > 2.5e9 && ask.cell.is_some() {
+        return Err(format!(
+            "detail.cell {cell} mm over that box is too fine: give a smaller box or a larger cell (about {} mm)",
+            round(((hi - lo).x * (hi - lo).y * (hi - lo).z / 2.5e9).cbrt())
+        ));
+    }
+    // up to the start of an operation of the last setup
+    let upto = match ask.upto_op {
+        Some(op) => {
+            let s = job.setups.last().unwrap();
+            let k = s.segs.iter().position(|g| s.path_ops[g.path as usize] == op).ok_or_else(|| format!("detail.upto_operation: no moves of operation {op} in {}", c.name))?;
+            s.first + k as u32
+        }
+        None => job.total(),
+    };
+    let t1 = std::time::Instant::now();
+    let field = Field::new(&job, upto, lo, hi, cell);
+    let t_env = t1.elapsed().as_secs_f64();
+    let t2 = std::time::Instant::now();
+    let mesh = crate::cam_hd_mesh::surface(&field, lo, hi, cell);
+    let t_mesh = t2.elapsed().as_secs_f64();
+    // the design: the bodies this setup machines
+    let t3 = std::time::Instant::now();
+    let pref = PartRef::new(bodies);
+    let spacing = ask.spacing.unwrap_or((cell * 2.0).max(0.02));
+    let faces = crate::cam_hd_dev::faces_in(&field, &pref, spacing, 400_000, (lo, hi));
+    let t_dev = t3.elapsed().as_secs_f64();
+    let w = |p: DVec3| {
+        let q = rot * p - o;
+        [round(q.x), round(q.y), round(q.z)]
+    };
+    let um = |x: f64| (x * 1e4).round() / 10.0;
+    // faces too small for a few samples (a faceted model's) don't make the list
+    let mut rows: Vec<&crate::cam_hd_dev::FaceDev> = faces.iter().filter(|f| f.samples + f.beyond >= 5 || f.intended < 0.0).collect();
+    let worst_gouge = rows.iter().filter(|f| f.samples > 0).min_by(|a, b| a.min.total_cmp(&b.min)).copied();
+    let most_left = rows.iter().filter(|f| f.samples > 0).max_by(|a, b| a.max.total_cmp(&b.max)).copied();
+    rows.sort_by(|a, b| (b.max - b.min.min(0.0) * 4.0).total_cmp(&(a.max - a.min.min(0.0) * 4.0)));
+    let face_json = |f: &crate::cam_hd_dev::FaceDev| {
+        let rf = &pref.faces[f.face as usize];
+        let n = rot * rf.normal;
+        json!({"body": rf.body, "face": rf.index, "kind": rf.surf.key(), "area_mm2": round(rf.area), "center": w(rf.center), "normal": [round(n.x), round(n.y), round(n.z)],
                 "samples": f.samples, "intended_cut_um": (f.intended < 0.0).then(|| um(-f.intended)), "min_um": um(f.min), "max_um": um(f.max), "mean_um": um(f.mean), "rms_um": um(f.rms), "beyond_reach": f.beyond,
                 "min_at": w(f.min_at), "max_at": w(f.max_at)})
-        };
-        let gouged = faces.iter().filter(|f| f.samples > 0 && f.min < -0.002).count();
-        let ops: Vec<Vec<u64>> = job.setups.iter().map(|s| s.path_ops.clone()).collect();
-        let firsts: Vec<(u32, usize)> = job.setups.iter().enumerate().map(|(i, s)| (s.first, i)).collect();
-        let segs: Vec<Vec<u32>> = job.setups.iter().map(|s| s.segs.iter().map(|g| g.path).collect()).collect();
-        let op_of = move |k: u32| -> Option<u64> {
-            if k == NONE || k == CAP {
-                return None;
-            }
-            let si = firsts.iter().rposition(|f| f.0 <= k)?;
-            let p = *segs[si].get((k - firsts[si].0) as usize)?;
-            ops[si].get(p as usize).copied()
-        };
-        let op_name = |k: u32| -> Option<String> {
-            let si = job.setups.iter().rposition(|s| s.first <= k)?;
-            let op = op_of(k)?;
-            let cam = &self.ws.cams[chain[si]];
-            Some(format!("{} ({})", cam.op(op).map(|o| o.name.clone()).unwrap_or_default(), cam.name))
-        };
-        // every operation of the chain once, as "name (setup)", and each toolpath's place in that list
-        let mut labels: Vec<String> = vec![];
-        let mut path_label: Vec<Vec<usize>> = vec![];
-        for (si, s) in job.setups.iter().enumerate() {
-            let cam = &self.ws.cams[chain[si]];
-            let mut row = vec![];
-            for &op in &s.path_ops {
-                let l = format!("{} ({})", cam.op(op).map(|o| o.name.clone()).unwrap_or_default(), cam.name);
-                let k = labels.iter().position(|x| *x == l).unwrap_or_else(|| {
-                    labels.push(l);
-                    labels.len() - 1
-                });
-                row.push(k);
-            }
-            path_label.push(row);
+    };
+    let gouged = faces.iter().filter(|f| f.samples > 0 && f.min < -0.002).count();
+    let ops: Vec<Vec<u64>> = job.setups.iter().map(|s| s.path_ops.clone()).collect();
+    let firsts: Vec<(u32, usize)> = job.setups.iter().enumerate().map(|(i, s)| (s.first, i)).collect();
+    let segs: Vec<Vec<u32>> = job.setups.iter().map(|s| s.segs.iter().map(|g| g.path).collect()).collect();
+    let op_of = move |k: u32| -> Option<u64> {
+        if k == NONE || k == CAP {
+            return None;
         }
-        let firsts2: Vec<u32> = job.setups.iter().map(|s| s.first).collect();
-        let segs2: Vec<Vec<u32>> = job.setups.iter().map(|s| s.segs.iter().map(|g| g.path).collect()).collect();
-        let label_of = move |k: u32| -> Option<usize> {
-            if k == NONE || k == CAP {
-                return None;
-            }
-            let si = firsts2.iter().rposition(|f| *f <= k)?;
-            let p = *segs2[si].get((k - firsts2[si]) as usize)?;
-            path_label[si].get(p as usize).copied()
-        };
-        let overall = {
-            let o = crate::cam_hd_dev::Overall::of(&faces);
-            let pct = |n: usize| (n as f64 / o.samples.max(1) as f64 * 1000.0).round() / 10.0;
-            json!({"samples": o.samples, "cut_in_pct": pct(o.cut_in), "within_10um_pct": pct(o.within_10), "within_50um_pct": pct(o.within_50), "over_50um_pct": pct(o.over_50), "over_5mm_pct": pct(o.beyond), "intended_cut_pct": pct(o.intended)})
-        };
-        let summary = json!({
-            "setups": chain.iter().map(|&k| self.ws.cams[k].name.clone()).collect::<Vec<_>>(),
-            "moves": upto, "cell_mm": round(cell), "box": {"min": w(lo), "max": w(hi)},
-            "triangles": mesh.triangles(), "vertices": mesh.pos.len(),
-            "largest_gouge": worst_gouge.filter(|f| f.min < 0.0).map(|f| json!({"um": um(-f.min), "at": w(f.min_at), "operation": op_name(f.min_by), "face": face_json(f)})),
-            "most_stock_left": most_left.map(|f| json!({"um": um(f.max), "at": w(f.max_at), "face": face_json(f)})),
-            "faces_cut_into": gouged,
-            "overall": overall,
-            "faces": rows.iter().take(40).map(|f| face_json(f)).collect::<Vec<_>>(),
-            "faces_measured": rows.len(),
-            "time_s": {"build": round(t_build), "envelope": round(t_env), "surface": round(t_mesh), "compare": round(t_dev), "total": round(t0.elapsed().as_secs_f64())},
-            "note": "deviation from the design along each face's normal: + stock left on, - cut into the part, in micrometres; cuts by chamfer, deburr, trace, vcarve, tap and thread operations are intended_cut_um, not gouges; faces listed worst first (40 at most); beyond_reach counts samples with more than 5 mm on them (not machined there); positions in this setup's work coordinates",
-        });
-        drop(field);
-        Ok(Detail { mesh, dev: vec![], part: pref, rot, summary, op_of: Box::new(op_of), origin: o, labels, label_of: Box::new(label_of), job, lo, hi, cell, upto })
+        let si = firsts.iter().rposition(|f| f.0 <= k)?;
+        let p = *segs[si].get((k - firsts[si].0) as usize)?;
+        ops[si].get(p as usize).copied()
+    };
+    let op_name = |k: u32| -> Option<String> {
+        let si = job.setups.iter().rposition(|s| s.first <= k)?;
+        let op = op_of(k)?;
+        let cam = &built[si].0;
+        Some(format!("{} ({})", cam.op(op).map(|o| o.name.clone()).unwrap_or_default(), cam.name))
+    };
+    // every operation of the chain once, as "name (setup)", and each toolpath's place in that list
+    let mut labels: Vec<String> = vec![];
+    let mut path_label: Vec<Vec<usize>> = vec![];
+    for (si, s) in job.setups.iter().enumerate() {
+        let cam = &built[si].0;
+        let mut row = vec![];
+        for &op in &s.path_ops {
+            let l = format!("{} ({})", cam.op(op).map(|o| o.name.clone()).unwrap_or_default(), cam.name);
+            let k = labels.iter().position(|x| *x == l).unwrap_or_else(|| {
+                labels.push(l);
+                labels.len() - 1
+            });
+            row.push(k);
+        }
+        path_label.push(row);
     }
+    let firsts2: Vec<u32> = job.setups.iter().map(|s| s.first).collect();
+    let segs2: Vec<Vec<u32>> = job.setups.iter().map(|s| s.segs.iter().map(|g| g.path).collect()).collect();
+    let label_of = move |k: u32| -> Option<usize> {
+        if k == NONE || k == CAP {
+            return None;
+        }
+        let si = firsts2.iter().rposition(|f| *f <= k)?;
+        let p = *segs2[si].get((k - firsts2[si]) as usize)?;
+        path_label[si].get(p as usize).copied()
+    };
+    let overall = {
+        let o = crate::cam_hd_dev::Overall::of(&faces);
+        let pct = |n: usize| (n as f64 / o.samples.max(1) as f64 * 1000.0).round() / 10.0;
+        json!({"samples": o.samples, "cut_in_pct": pct(o.cut_in), "within_10um_pct": pct(o.within_10), "within_50um_pct": pct(o.within_50), "over_50um_pct": pct(o.over_50), "over_5mm_pct": pct(o.beyond), "intended_cut_pct": pct(o.intended)})
+    };
+    let summary = json!({
+        "setups": built.iter().map(|b| b.0.name.clone()).collect::<Vec<_>>(),
+        "moves": upto, "cell_mm": round(cell), "box": {"min": w(lo), "max": w(hi)},
+        "triangles": mesh.triangles(), "vertices": mesh.pos.len(),
+        "largest_gouge": worst_gouge.filter(|f| f.min < 0.0).map(|f| json!({"um": um(-f.min), "at": w(f.min_at), "operation": op_name(f.min_by), "face": face_json(f)})),
+        "most_stock_left": most_left.map(|f| json!({"um": um(f.max), "at": w(f.max_at), "face": face_json(f)})),
+        "faces_cut_into": gouged,
+        "overall": overall,
+        "faces": rows.iter().take(40).map(|f| face_json(f)).collect::<Vec<_>>(),
+        "faces_measured": rows.len(),
+        "time_s": {"build": round(t_build), "envelope": round(t_env), "surface": round(t_mesh), "compare": round(t_dev), "total": round(t_build + t0.elapsed().as_secs_f64())},
+        "note": "deviation from the design along each face's normal: + stock left on, - cut into the part, in micrometres; cuts by chamfer, deburr, trace, vcarve, tap and thread operations are intended_cut_um, not gouges; faces listed worst first (40 at most); beyond_reach counts samples with more than 5 mm on them (not machined there); positions in this setup's work coordinates",
+    });
+    drop(field);
+    Ok(Detail { mesh, dev: vec![], part: pref, rot, summary, op_of: Box::new(op_of), origin: o, labels, label_of: Box::new(label_of), job, lo, hi, cell, upto })
 }
 
 impl Detail {
