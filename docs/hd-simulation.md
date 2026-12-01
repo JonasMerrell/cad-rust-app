@@ -71,6 +71,35 @@ The card at the right has:
   clicking one goes there and marks it.
 - *Save as web page…* writes the page described above, with the colouring and range picked.
 
+## The posted program
+
+`verify_gcode` with `detail` runs the same simulation on a program as it was posted (or edited since),
+instead of on the toolpaths the setup makes now. Its moves are read back with each arc (G2/G3) cut into
+lines within 0.2 µm of it, so the post's arc fitting and its rounding to the micrometre show. A job's program
+(several stations) is split at its station switches, and every setup of the chain that the program runs is
+read from it. The setups before that aren't in the program are swept from their toolpaths. `from_program` in
+the result lists which setups came from the program. `picture` saves the PNG and `page` saves the web page.
+The stamp isn't checked here (`stamp_clean` only says what it says); `verify_gcode` without `detail` makes that
+check.
+
+```json
+{"tool": "verify_gcode", "args": {"cam": 0, "path": "op1.nc", "detail": {}, "picture": "op1-posted.png"}}
+{"tool": "verify_gcode", "args": {"cam": 1, "path": "car-job.nc", "detail": {"box": {"min": [-8, -30, 4], "max": [8, -14, 12]}}, "page": "roof-posted.html"}}
+```
+
+On the bench jobs the posted programs leave what their toolpaths leave, to within a micrometre or so:
+
+| job | from the toolpaths | from the posted program |
+|---|---|---|
+| Eclipse car op 1 (rcnc post, arcs) | 19 437 moves, largest cut-in 1.0 µm, 43.3 % within 10 µm, 2.6 s | 71 634 moves, 0.5 µm, 41.8 %, 3.2 s |
+| Eclipse car op 1 + op 2, both from the job's program | largest cut-in 2.4 µm, 85.3 % within 10 µm | 145 791 moves, 3.3 µm, 84.3 %, 4.6 s |
+| 30 × 20 part, LinuxCNC post | largest cut-in 1.7 µm, 60.1 % within 10 µm | 22 683 moves, 2.0 µm, 60.1 %, 2.3 s |
+| its pocket corner, 5 mm box | 2.1 µm | 2.4 µm |
+
+What a machine adds on top isn't simulated: its path blending (LinuxCNC's `G64 P0.01` in the program's
+header lets it round corners by up to 10 µm, and the rcnc post's `G64` without P blends as the controller
+chooses), servo following error, and the tool's runout and deflection.
+
 ## How it works
 
 Each setup cuts along its own spindle axis. Over a grid in that setup's frame (`cam_hd::envelope_cpu`)
@@ -119,6 +148,14 @@ netdash, 12 threads of a Xeon E5-2650L v3 (shared with other jobs), CPU only:
 
 The envelope, the part that grows with the number of moves, is under a tenth to a third of the time. The
 surface, which grows with the number of triangles, is most of it.
+
+A GPU envelope in rCAD itself (the browser page already sweeps on the GPU for playback) wasn't built: the
+envelope is a tenth to a third of the time, so even a free one would save well under a second on these jobs.
+The time is in drawing the surface and measuring it against the design.
+
+Every setup is a 3-axis or 3+2 setup: a tool axis fixed for the whole setup. 4- and 5-axis moves (a rotary
+axis turning during a cut) aren't swept; the grids are per spindle direction, so a rotary job would need the
+envelope along a moving axis.
 
 ## What it found
 

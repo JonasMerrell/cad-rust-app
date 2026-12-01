@@ -303,7 +303,9 @@ fn detail_simulation_measures_what_is_left() {
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {}, "path": "hd.png"}},
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"box": {"min": [0, 0, -12], "max": [6, 6, 0]}, "colour": "operation"}}},
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"cel": 0.1}}},
-            {"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"range": 0.01}, "path": "hd.html"}}
+            {"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"range": 0.01}, "path": "hd.html"}},
+            {"tool": "export_gcode", "args": {"cam": 0, "path": "hd.nc", "allow_problems": true}},
+            {"tool": "verify_gcode", "args": {"cam": 0, "path": "hd.nc", "detail": {}, "picture": "hd-gcode.png"}}
         ])
         .to_string(),
     )
@@ -333,6 +335,14 @@ fn detail_simulation_measures_what_is_left() {
     assert!(html.contains("window.HD = ") && html.contains("\"range\":0.01") && html.contains("most_stock_left") && !html.contains("/*__DATA__*/"));
     // with the moves to play back
     assert!(html.contains("\"play\":{") && html.contains("\"earlier\":false"), "no playback in the page");
+    // the posted program (its corners as arcs) read back at micrometres leaves the same
+    let prog = &out[11]["result"];
+    assert_eq!(prog["from_program"].as_array().map(|a| a.len()), Some(1), "{prog}");
+    assert!((prog["most_stock_left"]["um"].as_f64().unwrap() - 250.0).abs() < 1.0, "{prog}");
+    for f in prog["faces"].as_array().unwrap().iter().filter(|f| f["normal"][2].as_f64().unwrap().abs() < 0.1) {
+        assert!(f["max_um"].as_f64().unwrap() < 1.5 && f["min_um"].as_f64().unwrap() > -1.5, "{f}");
+    }
+    assert!(dir.join("hd-gcode.png").exists());
 }
 
 /// A Rhai script builds a feature tree, not baked solids: the saved document has the variables,
