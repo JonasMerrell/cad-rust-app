@@ -409,6 +409,7 @@ fn sketch_add_dims_drive_the_geometry() {
         ]}},
         {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": 5}}},
         {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "ellipse", "center": [0, 0], "major_end": [5, 0], "minor_radius": 2, "dims": true}]}},
+        {"tool": "set_variable", "args": {"name": "d", "expr": "20"}},
         {"tool": "save_document", "args": {"path": "dims.json"}}
     ]);
     std::fs::write(dir.join("dims-run.json"), steps.to_string()).unwrap();
@@ -425,6 +426,9 @@ fn sketch_add_dims_drive_the_geometry() {
     assert!((part["volume_mm3"].as_f64().unwrap() - vol).abs() < 0.5, "{part}");
     // an item without dimensionable sizes says which ones have them
     assert!(lines[4]["error"].as_str().unwrap().contains("ellipse takes no dims"), "{}", lines[4]);
+    // a sketch that was already solved is solved again when a variable it uses changes
+    let part = &lines[5]["result"]["parts"][0];
+    assert_eq!(part["bbox_mm"], json!([[-25.0, -20.0, 0.0], [25.0, 20.0, 5.0]]), "{}", lines[5]);
 }
 
 /// set_rollback builds only the features above the bar, keeps the rest, and comes back in the
