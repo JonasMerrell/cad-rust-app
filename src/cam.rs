@@ -1150,6 +1150,11 @@ pub struct ProbeOp {
     /// jaw's top).
     #[serde(skip_serializing_if = "is_zero")]
     pub jaw_x: f64,
+    /// The stock's middle (block or boss centre on the stock): take X from the stock's face on this side
+    /// alone (-1 = −X, 1 = +X, 0 = from both X faces) and the stock's X size; the other X face is not touched.
+    /// For stock with one end out of the probe's reach (a plate at the edge of the table). rcnc: `XFACE=`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub x_face: f64,
     #[serde(skip_serializing_if = "is_zero")]
     pub jaw_z: f64,
     /// rcnc Find stock with `jaw_x`: work X of the face that lies against the fixed jaw, when it isn't the
@@ -1164,7 +1169,7 @@ pub struct ProbeOp {
 
 impl Default for ProbeOp {
     fn default() -> Self {
-        ProbeOp { cycle: ProbeCycle::Z, side: "left".into(), on_part: false, size: 0.0, depth: 4.0, clearance: 5.0, overtravel: 5.0, inset: 8.0, with_z: false, tolerance: 1.0, max_turn: 0.2, jaw_x: 0.0, jaw_z: 0.0, jaw_at: None, find_size: None }
+        ProbeOp { cycle: ProbeCycle::Z, side: "left".into(), on_part: false, size: 0.0, depth: 4.0, clearance: 5.0, overtravel: 5.0, inset: 8.0, with_z: false, tolerance: 1.0, max_turn: 0.2, jaw_x: 0.0, x_face: 0.0, jaw_z: 0.0, jaw_at: None, find_size: None }
     }
 }
 

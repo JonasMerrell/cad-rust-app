@@ -513,7 +513,9 @@ pub fn gcode_job(st: &[Station], order: Option<Vec<(usize, usize)>>) -> String {
                     let vise = vise_request(cam, lo, hi, origin);
                     // rcnc takes the saved vise location or a touched jaw, not both: the vise wins
                     let jaw = if vise.is_some() { None } else { jaw };
-                    find_stock(&mut o, p, jaw, size, lo, hi, origin, !cam.probe.z_reference.trim().is_empty(), vise);
+                    // X from one face of the stock (set on either stock probe); the fixed jaw, saved or touched, wins
+                    let x_face = probes().map(|p| p.x_face).find(|x| *x != 0.0).filter(|_| vise.is_none() && jaw.is_none());
+                    find_stock(&mut o, p, jaw, size, lo, hi, origin, !cam.probe.z_reference.trim().is_empty(), vise, x_face);
                     found_stock[si] = true;
                 }
                 continue;
@@ -797,16 +799,22 @@ fn vise_request(cam: &Cam, lo: DVec3, hi: DVec3, origin: DVec3) -> Option<String
 /// of the stock, rcnc probes its top and four sides, checks its size and sets the work zero so the stock's
 /// top centre reads its place in this setup. Every tool measured after it is zeroed on the probed top.
 #[allow(clippy::too_many_arguments)]
-fn find_stock(o: &mut Out, p: &crate::cam::ProbeOp, jaw: Option<&crate::cam::ProbeOp>, find_size: Option<[f64; 2]>, lo: DVec3, hi: DVec3, origin: DVec3, keep_z: bool, vise: Option<String>) {
+fn find_stock(o: &mut Out, p: &crate::cam::ProbeOp, jaw: Option<&crate::cam::ProbeOp>, find_size: Option<[f64; 2]>, lo: DVec3, hi: DVec3, origin: DVec3, keep_z: bool, vise: Option<String>, x_face: Option<f64>) {
     let mut size = hi - lo;
     if let Some([x, y]) = find_size {
         size = DVec3::new(x, y, size.z);
     }
     let top_centre = DVec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, hi.z) - origin;
     o.line(&comment("rcnc Find stock: jog the probe over the middle of the stock, a few mm above it, and press Continue"));
+    if let Some(x) = x_face {
+        o.line(&comment(&format!(
+            "X comes from the stock's {} face alone and the X size above: the other X face is not touched, the X size is not checked",
+            if x < 0.0 { "-X" } else { "+X" }
+        )));
+    }
     o.line(&comment(&format!("Find stock touches the sides {} below the top: measure sawn stock there, its ends may not be square", num(p.depth))));
     o.line(&comment(&format!(
-        "RCNC FIND_STOCK SIZE={},{},{} AT={},{},{} TOL={} DEPTH={}{}{}{}",
+        "RCNC FIND_STOCK SIZE={},{},{} AT={},{},{} TOL={} DEPTH={}{}{}{}{}",
         num(size.x),
         num(size.y),
         num(size.z),
@@ -823,7 +831,8 @@ fn find_stock(o: &mut Out, p: &crate::cam::ProbeOp, jaw: Option<&crate::cam::Pro
             j.jaw_at.map(|x| format!(" JAWAT={}", num(x))).unwrap_or_default()
         ))
         .unwrap_or_default(),
-        vise.unwrap_or_default()
+        vise.unwrap_or_default(),
+        x_face.map(|x| format!(" XFACE={}", if x < 0.0 { -1 } else { 1 })).unwrap_or_default()
     )));
     o.forget();
 }

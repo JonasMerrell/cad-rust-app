@@ -347,13 +347,24 @@ pub fn plan(ctx: &Ctx, op: &Operation, r: f64, fast: f64, slow: f64) -> Result<(
             };
             b.above = top + retract;
             let tip = tip_below(top, bottom, &b);
-            let x0 = b.side(DVec2::new(c.x - half.x, c.y), 0, 1.0, tip, None);
-            let x1 = b.side(DVec2::new(c.x + half.x, c.y), 0, -1.0, tip, None);
-            let y0 = b.side(DVec2::new(c.x, c.y - half.y), 1, 1.0, tip, Some([x0, x1]));
-            let y1 = b.side(DVec2::new(c.x, c.y + half.y), 1, -1.0, tip, Some([x0, x1]));
-            sets.push(Set { axis: 0, touches: vec![x0, x1], target: c.x });
-            sets.push(Set { axis: 1, touches: vec![y0, y1], target: c.y });
-            what = name;
+            if found.is_none() && !p.on_part && p.x_face != 0.0 {
+                // X from one face of the stock alone: the other is out of reach, the X size is the stock's
+                let s_ = p.x_face.signum();
+                let x = b.side(DVec2::new(c.x + s_ * half.x, c.y), 0, -s_, tip, None);
+                let y0 = b.side(DVec2::new(c.x, c.y - half.y), 1, 1.0, tip, None);
+                let y1 = b.side(DVec2::new(c.x, c.y + half.y), 1, -1.0, tip, None);
+                sets.push(Set { axis: 0, touches: vec![x], target: c.x + s_ * half.x });
+                sets.push(Set { axis: 1, touches: vec![y0, y1], target: c.y });
+                what = format!("{name}, X from its {} face alone", if s_ < 0.0 { "-X" } else { "+X" });
+            } else {
+                let x0 = b.side(DVec2::new(c.x - half.x, c.y), 0, 1.0, tip, None);
+                let x1 = b.side(DVec2::new(c.x + half.x, c.y), 0, -1.0, tip, None);
+                let y0 = b.side(DVec2::new(c.x, c.y - half.y), 1, 1.0, tip, Some([x0, x1]));
+                let y1 = b.side(DVec2::new(c.x, c.y + half.y), 1, -1.0, tip, Some([x0, x1]));
+                sets.push(Set { axis: 0, touches: vec![x0, x1], target: c.x });
+                sets.push(Set { axis: 1, touches: vec![y0, y1], target: c.y });
+                what = name;
+            }
         }
     }
     let plan = Plan { touches: b.touches, steps: b.steps, sets, fast: fast.max(1.0), slow: slow.max(1.0), latch: 1.0, overtravel: p.overtravel.max(0.5), what };
@@ -508,6 +519,41 @@ mod tests {
             sim.run_to(usize::MAX, usize::MAX);
             assert!(sim.events.is_empty(), "{res}: {:?}", sim.events);
         }
+    }
+
+    /// The stock's middle with X from one face: three touches instead of four, none on the far X side, and
+    /// the same work zero as from both faces.
+    #[test]
+    fn block_centre_from_one_x_face() {
+        let part = plate();
+        let mut c = setup("linuxcnc");
+        let id = probe_op(&mut c, |o| o.probing.as_mut().unwrap().cycle = ProbeCycle::Boss);
+        let ctx = crate::cam_paths::Ctx::new(&c, &part);
+        let (origin, stock) = (ctx.origin, ctx.stock);
+        let paths = generate(&c, &part);
+        let both = paths.iter().find(|p| p.op == id).unwrap().probe.clone().unwrap();
+        assert_eq!(both.touches, 4);
+        c.op_mut(id).unwrap().probing.as_mut().unwrap().x_face = -1.0;
+        let paths = generate(&c, &part);
+        let tp = paths.iter().find(|p| p.op == id).unwrap();
+        assert!(tp.warnings.is_empty(), "{:?}", tp.warnings);
+        let one = tp.probe.as_ref().unwrap();
+        assert_eq!(one.touches, 3);
+        assert!(one.what.ends_with("X from its -X face alone"), "{}", one.what);
+        assert_eq!(one.sets[0].touches.len(), 1);
+        assert!((one.sets[0].target - stock.0.x).abs() < 1e-9, "X is set at the face: {}", one.sets[0].target);
+        assert_eq!(one.sets[1].target, both.sets[1].target);
+        // the probe never goes beyond the middle of the stock in X
+        let mid = (stock.0.x + stock.1.x) / 2.0;
+        let xs = tp.moves.iter().filter_map(|m| match m {
+            crate::cam_paths::Move::Rapid(p) | crate::cam_paths::Move::Feed(p, _) => Some(p[0]),
+            _ => None,
+        });
+        assert!(xs.clone().count() > 0 && xs.clone().all(|x| x <= mid + 1e-6), "a move on the far side");
+        let _ = origin;
+        let mut sim = crate::cam_sim::Sim::new(&c, &part, stock, &paths, 200);
+        sim.run_to(usize::MAX, usize::MAX);
+        assert!(sim.events.is_empty(), "{:?}", sim.events);
     }
 
     #[test]
