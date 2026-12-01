@@ -22,6 +22,7 @@ button.on { color: #fff; background: var(--accent); border-color: var(--accent);
   padding: 8px 12px max(8px, env(safe-area-inset-bottom, 0px)); display: grid; gap: 6px; }
 .row { display: flex; gap: 10px; align-items: center; }
 .row label { color: var(--muted); white-space: nowrap; }
+select { font: inherit; color: var(--fg); background: #2a2e35; border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; }
 input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
 #bar { height: 10px; border-radius: 5px; flex: 1; }
 .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -49,15 +50,21 @@ input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
 <canvas id="view" tabindex="0" aria-label="High-detail simulation: drag to orbit, pinch or scroll to zoom, tap to read the deviation"></canvas>
 <div id="loading">Loading the simulation…</div>
 <div id="top">
+  <button data-m="play">Playback</button><button data-m="result">Result</button><span style="width:10px;flex:none"></span>
   <button data-c="finish">Finish</button><button data-c="deviation">Deviation</button><button data-c="operation">Operation</button>
   <span class="gap"></span><button id="fitb">Fit</button><button id="sumb">Summary</button>
 </div>
 <div id="readout" hidden></div>
 <div id="panel" hidden></div>
 <div id="bottom">
+  <div id="timeRow" hidden style="display:grid;gap:4px">
+    <div class="row"><button id="play">Play</button><div style="flex:1;display:grid"><canvas id="bands" style="width:100%;height:6px;border-radius:3px"></canvas><input type="range" id="time" min="0" max="10000" value="0"></div>
+      <select id="speed" title="playback speed"></select><select id="res" title="height map resolution"><option value="1024">1024</option><option value="2048" selected>2048</option><option value="4096">4096</option></select></div>
+    <div class="num mut" id="tlabel"></div>
+  </div>
   <div class="row" id="devRow"><span class="num" id="lo"></span><div id="bar"></div><span class="num" id="hi"></span></div>
   <div class="row" id="rangeRow"><label for="range">Full colour at</label><input type="range" id="range" min="0" max="10" step="1"><span class="num" id="rlabel"></span></div>
-  <div class="row" id="opRow" hidden style="flex-wrap: wrap; gap: 4px 12px"></div>
+  <div class="row" id="opRow" hidden style="flex-wrap: wrap; gap: 2px 12px; max-height: 44px; overflow-y: auto; font-size: 12px"></div>
   <div id="title"></div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
@@ -160,7 +167,9 @@ function paint() {
     else put(i, isNaN(dev[i]) ? FAR : devRgb(dev[i] / range));
   }
   geo.attributes.color.needsUpdate = true;
-  document.querySelectorAll('#top [data-c]').forEach(b => b.classList.toggle('on', b.dataset.c === colour));
+  if (play.on && colour === 'deviation') colour = 'operation';
+  if (play.mode) play.mode();
+  document.querySelectorAll('#top [data-c]').forEach(b => { b.classList.toggle('on', b.dataset.c === colour); b.hidden = play.on && b.dataset.c === 'deviation'; });
   $('devRow').hidden = $('rangeRow').hidden = colour !== 'deviation';
   $('opRow').hidden = colour !== 'operation';
   const r = range * 1000;
@@ -174,6 +183,402 @@ $('range').oninput = e => { range = RANGES[+e.target.value]; paint(); };
 {
   const used = new Set(); for (let i = 0; i < N; i++) if (lab[i] < CAP) used.add(lab[i]);
   $('opRow').innerHTML = S.labels.map((l, k) => used.has(k) ? `<span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:rgb(${S.colours[k % S.colours.length].join(',')})"></span> ${esc(l)}</span>` : '').join('');
+}
+
+// ---------------------------------------------------------------- playback
+// The setup's moves are swept again on the GPU, in order, into a height map over the box: each move draws its
+// footprint, and every pixel takes the lowest its cutter's surface reaches there over the whole move (the same
+// envelope as the simulation, cam_hd.rs Cutter::envelope), kept by the depth test. The colour target keeps which
+// move cut it. The map starts from the stock the setup gets (the stock box, or what the setups before left).
+const PL = S.play;
+const play = { on: false, t: 0, total: 0, done: 0, playing: false, speed: 1, res: 2048, last: 0, k: -1 };
+let showPlay = null;
+if (PL && PL.n > 0) {
+  const n = PL.n, A = f32(PL.a), Bm = f32(PL.b), CUT = u16(PL.cut), LAB = u16(PL.lab), SEC = f32(PL.secs);
+  const lo = new THREE.Vector3(...PL.lo), hi = new THREE.Vector3(...PL.hi), work = new THREE.Vector3(...PL.work);
+  const start = new Float64Array(n + 1);
+  for (let k = 0; k < n; k++) start[k + 1] = start[k] + Math.max(0, SEC[k]);
+  play.total = start[n];
+  const cutter = k => PL.cutters[CUT[k]] || [1, 0, 0, 0];
+  // the moves as quads: 6 corners each; position = (along, across, move index)
+  const quad = [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]];
+  const P3 = new Float32Array(n * 18), PA = new Float32Array(n * 18), PB = new Float32Array(n * 18), PT = new Float32Array(n * 24);
+  for (let k = 0; k < n; k++) {
+    const c = cutter(k);
+    for (let v = 0; v < 6; v++) {
+      const o = (6 * k + v);
+      P3[3 * o] = quad[v][0]; P3[3 * o + 1] = quad[v][1]; P3[3 * o + 2] = k;
+      for (let j = 0; j < 3; j++) { PA[3 * o + j] = A[3 * k + j]; PB[3 * o + j] = Bm[3 * k + j]; }
+      for (let j = 0; j < 4; j++) PT[4 * o + j] = c[j];
+    }
+  }
+  const cutGeo = new THREE.BufferGeometry();
+  cutGeo.setAttribute('position', new THREE.BufferAttribute(P3, 3));
+  cutGeo.setAttribute('aA', new THREE.BufferAttribute(PA, 3));
+  cutGeo.setAttribute('aB', new THREE.BufferAttribute(PB, 3));
+  cutGeo.setAttribute('aT', new THREE.BufferAttribute(PT, 4));
+  // the move under way, cut as far as the tool has got
+  const partGeo = new THREE.BufferGeometry();
+  const q3 = new Float32Array(18), qa = new Float32Array(18), qb = new Float32Array(18), qt = new Float32Array(24);
+  partGeo.setAttribute('position', new THREE.BufferAttribute(q3, 3));
+  partGeo.setAttribute('aA', new THREE.BufferAttribute(qa, 3));
+  partGeo.setAttribute('aB', new THREE.BufferAttribute(qb, 3));
+  partGeo.setAttribute('aT', new THREE.BufferAttribute(qt, 4));
+  const ENV = `
+float hh(float rho, vec4 T) {
+  float r = T.x; rho = clamp(rho, 0.0, r);
+  if (T.y < 0.5) { float cr = T.z, a = r - cr; if (rho <= a) return 0.0; float d = min(rho - a, cr); return cr - sqrt(max(cr * cr - d * d, 0.0)); }
+  if (T.y < 1.5) return max(rho - T.z, 0.0) / max(T.w, 1e-9);
+  float tr = T.z, hf = T.w, rt = tr * cos(hf);
+  if (rho <= rt) return tr - sqrt(max(tr * tr - rho * rho, 0.0));
+  return tr * (1.0 - sin(hf)) + (rho - rt) / max(tan(hf), 1e-9);
+}
+float dh(float rho, vec4 T) {
+  float r = T.x; rho = clamp(rho, 0.0, r);
+  if (T.y < 0.5) { float cr = T.z, a = r - cr; if (rho <= a) return 0.0; float d = rho - a; float s = sqrt(max(cr * cr - d * d, 0.0)); return s <= 1e-9 ? 1e9 : d / s; }
+  if (T.y < 1.5) return rho <= T.z ? 0.0 : 1.0 / max(T.w, 1e-9);
+  float tr = T.z, hf = T.w;
+  if (rho <= tr * cos(hf)) { float s = sqrt(max(tr * tr - rho * rho, 0.0)); return s <= 1e-9 ? 1e9 : rho / s; }
+  return 1.0 / max(tan(hf), 1e-9);
+}
+float ddh(float rho, vec4 T) {
+  float r = T.x; rho = clamp(rho, 0.0, r);
+  if (T.y < 0.5) { float cr = T.z, a = r - cr; if (rho <= a) return 0.0; float d = rho - a; float s = max(cr * cr - d * d, 0.0); return s <= 1e-18 ? 1e18 : cr * cr / (s * sqrt(s)); }
+  if (T.y < 1.5) return 0.0;
+  float tr = T.z, hf = T.w;
+  if (rho <= tr * cos(hf)) { float s = max(tr * tr - rho * rho, 0.0); return s <= 1e-18 ? 1e18 : tr * tr / (s * sqrt(s)); }
+  return 0.0;
+}
+const float INF = 1e30;
+float ballSweep(vec3 a, vec3 b, vec2 p, float r, float t0, float t1) {
+  vec3 c0 = vec3(a.xy, a.z + r), dir = b - a;
+  float len2 = dot(dir, dir), best = INF;
+  for (int i = 0; i < 2; i++) {
+    vec3 c = c0 + dir * (i == 0 ? t0 : t1);
+    vec2 w = p - c.xy; float h2 = r * r - dot(w, w);
+    if (h2 >= 0.0) best = min(best, c.z - sqrt(h2));
+  }
+  vec3 u = dir / sqrt(len2);
+  vec3 w0 = vec3(p - c0.xy, -c0.z);
+  float uz = u.z, w0u = dot(w0, u);
+  float qa = 1.0 - uz * uz, qb = 2.0 * (w0.z - w0u * uz), qc = dot(w0, w0) - w0u * w0u - r * r;
+  if (qa > 1e-7) {
+    float disc = qb * qb - 4.0 * qa * qc;
+    if (disc >= 0.0) {
+      float z = (-qb - sqrt(disc)) / (2.0 * qa);
+      vec3 w = w0 + vec3(0.0, 0.0, z);
+      float t = dot(w, dir) / len2;
+      if (t >= t0 - 1e-6 && t <= t1 + 1e-6) best = min(best, z);
+    }
+  }
+  return best;
+}
+// the lowest the cutter's surface reaches over p as its tip goes from a to b, or INF
+float envelope(vec3 a, vec3 b, vec2 p, vec4 T) {
+  float r = T.x;
+  vec2 q = p - a.xy, d = b.xy - a.xy;
+  float dz = b.z - a.z, dd = dot(d, d), qq = dot(q, q);
+  if (dd < 1e-12) { if (qq > r * r) return INF; return min(a.z, b.z) + hh(sqrt(qq), T); }
+  float qd = dot(q, d), disc = qd * qd - dd * (qq - r * r);
+  if (disc < 0.0) return INF;
+  float s = sqrt(disc), t0 = max((qd - s) / dd, 0.0), t1 = min((qd + s) / dd, 1.0);
+  if (t0 > t1) return INF;
+  if (abs(dz) < 1e-9) return a.z + hh(length(q - d * clamp(qd / dd, t0, t1)), T);
+  if (T.y < 0.5 && T.z <= 0.0) return a.z + dz * (dz > 0.0 ? t0 : t1);
+  if (T.y < 0.5 && abs(T.z - r) < 1e-7) return ballSweep(a, b, p, r, t0, t1);
+  float lo = t0, hi = t1;
+  #define F(t) (a.z + dz * (t) + hh(length(q - d * (t)), T))
+  for (int side = 0; side < 2; side++) {
+    float t = side == 0 ? lo : hi;
+    vec2 pp = q - d * t; float rr = length(pp);
+    float s1 = rr < 1e-9 ? dz : dz + dh(rr, T) * (t * dd - qd) / rr;
+    if (side == 0 && s1 >= 0.0) return F(lo);
+    if (side == 1 && s1 <= 0.0) return F(hi);
+  }
+  float t = 0.5 * (lo + hi);
+  for (int i = 0; i < 40; i++) {
+    vec2 pp = q - d * t; float rr = length(pp);
+    float s1, s2;
+    if (rr < 1e-9) { s1 = dz; s2 = 0.0; }
+    else { float r1 = (t * dd - qd) / rr, r2 = (dd - r1 * r1) / rr, h1 = dh(rr, T); s1 = dz + h1 * r1; s2 = ddh(rr, T) * r1 * r1 + h1 * r2; }
+    if (s1 < 0.0) lo = t; else hi = t;
+    if (hi - lo < 1e-7 || abs(s1) < 1e-9) break;
+    float nt = s2 > 0.0 ? t - s1 / s2 : -1.0;
+    t = (nt > lo && nt < hi) ? nt : 0.5 * (lo + hi);
+  }
+  return min(F(t), min(F(t0), F(t1)));
+}`;
+  const cutMat = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: { uLo: { value: lo }, uHi: { value: hi }, uPx: { value: 0.05 } },
+    vertexShader: `
+in vec3 aA; in vec3 aB; in vec4 aT;
+uniform vec3 uLo, uHi; uniform float uPx;
+out vec2 vXY; flat out vec3 vA; flat out vec3 vB; flat out vec4 vT; flat out float vI;
+void main() {
+  vec2 d = aB.xy - aA.xy; float L = length(d);
+  vec2 u = L > 1e-9 ? d / L : vec2(1.0, 0.0), w = vec2(-u.y, u.x);
+  float r = aT.x + 2.0 * uPx;
+  vec2 p = 0.5 * (aA.xy + aB.xy) + u * position.x * (0.5 * L + r) + w * position.y * r;
+  vXY = p; vA = aA; vB = aB; vT = aT; vI = position.z;
+  gl_Position = vec4((p - uLo.xy) / (uHi.xy - uLo.xy) * 2.0 - 1.0, 0.0, 1.0);
+}`,
+    fragmentShader: `
+precision highp float;
+uniform vec3 uLo, uHi;
+in vec2 vXY; flat in vec3 vA; flat in vec3 vB; flat in vec4 vT; flat in float vI;
+out vec4 oColour;
+${ENV}
+void main() {
+  float e = envelope(vA, vB, vXY, vT);
+  if (!(e < 1e29)) discard;
+  float d = (e - uLo.z) / (uHi.z - uLo.z);
+  if (d >= 1.0) discard;
+  gl_FragDepth = max(d, 0.0);
+  float i = vI;
+  oColour = vec4(mod(i, 256.0) / 255.0, mod(floor(i / 256.0), 256.0) / 255.0, floor(i / 65536.0) / 255.0, 1.0);
+}`,
+    depthTest: true, depthWrite: true, depthFunc: THREE.LessDepth,
+  });
+  const cutMesh = new THREE.Mesh(cutGeo, cutMat); cutMesh.frustumCulled = false;
+  const partMesh = new THREE.Mesh(partGeo, cutMat); partMesh.frustumCulled = false;
+  const cutScene = new THREE.Scene(), partScene = new THREE.Scene();
+  cutScene.add(cutMesh); partScene.add(partMesh);
+  const cutCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+  // the stock the setup starts from: heights against the box, 65535 none
+  const H0 = PL.h0, h0q = u16(H0.data), h0 = new Float32Array(H0.nx * H0.ny);
+  for (let i = 0; i < h0.length; i++) h0[i] = h0q[i] === 65535 ? -1 : h0q[i] / 65534;
+  const h0Tex = new THREE.DataTexture(h0, H0.nx, H0.ny, THREE.RedFormat, THREE.FloatType);
+  h0Tex.needsUpdate = true;
+  // each move's operation, for colouring
+  const LW = 2048, LH = Math.ceil(n / LW) || 1, labF = new Float32Array(LW * LH).fill(65535);
+  for (let k = 0; k < n; k++) labF[k] = LAB[k];
+  const labTex = new THREE.DataTexture(labF, LW, LH, THREE.RedFormat, THREE.FloatType); labTex.needsUpdate = true;
+  const pal = []; for (let k = 0; k < 8; k++) { const c = S.colours[k % S.colours.length]; pal.push(new THREE.Vector3(c[0] / 255, c[1] / 255, c[2] / 255)); }
+
+  let rt = null, nx = 0, ny = 0;
+  const grid = new THREE.BufferGeometry();
+  const dispMat = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: {
+      tD: { value: null }, tC: { value: null }, tH: { value: h0Tex }, tL: { value: labTex }, uN: { value: new THREE.Vector2() }, uHN: { value: new THREE.Vector2(H0.nx, H0.ny) },
+      uLo: { value: lo }, uHi: { value: hi }, uMode: { value: 1 }, uNow: { value: 0 }, uFresh: { value: 1 }, uPal: { value: pal },
+      uLight: { value: new THREE.Vector3(0, 0, 1) }, uRake: { value: new THREE.Vector3(-1, 0.6, 0.35).normalize() }, uEye: { value: new THREE.Vector3() },
+    },
+    vertexShader: `
+uniform sampler2D tD, tH; uniform vec2 uN, uHN; uniform vec3 uLo, uHi;
+out vec2 vUV; out vec3 vP; out float vSkirt;
+float h0at(vec2 uv) {
+  vec2 f = uv * uHN - 0.5; ivec2 i = ivec2(floor(f)); vec2 t = f - floor(f); ivec2 m = ivec2(uHN) - 1;
+  float a = texelFetch(tH, clamp(i, ivec2(0), m), 0).r, b = texelFetch(tH, clamp(i + ivec2(1, 0), ivec2(0), m), 0).r;
+  float c = texelFetch(tH, clamp(i + ivec2(0, 1), ivec2(0), m), 0).r, d = texelFetch(tH, clamp(i + ivec2(1, 1), ivec2(0), m), 0).r;
+  if (min(min(a, b), min(c, d)) < 0.0) return texelFetch(tH, clamp(ivec2(f + 0.5), ivec2(0), m), 0).r;
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+void main() {
+  vec2 uv = position.xy;
+  float h = h0at(uv);
+  float z;
+  if (h < 0.0) z = uLo.z - 1.0;
+  else {
+    float dz = texelFetch(tD, clamp(ivec2(uv * uN), ivec2(0), ivec2(uN) - 1), 0).r;
+    z = min(uLo.z + h * (uHi.z - uLo.z), uLo.z + dz * (uHi.z - uLo.z));
+  }
+  vSkirt = position.z;
+  if (position.z > 0.5) z = h < 0.0 ? uLo.z - 1.0 : uLo.z;
+  vec3 p = vec3(mix(uLo.xy, uHi.xy, uv), z);
+  vUV = uv; vP = p;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}`,
+    fragmentShader: `
+precision highp float;
+uniform sampler2D tD, tC, tH, tL; uniform vec2 uN, uHN; uniform vec3 uLo, uHi; uniform int uMode; uniform float uNow, uFresh; uniform vec3 uPal[8];
+uniform vec3 uLight, uRake, uEye;
+in vec2 vUV; in vec3 vP; in float vSkirt;
+out vec4 oColour;
+float h0n(ivec2 t) { vec2 uv = (vec2(t) + 0.5) / uN; ivec2 i = clamp(ivec2(uv * uHN), ivec2(0), ivec2(uHN) - 1); return texelFetch(tH, i, 0).r; }
+float hAt(ivec2 t) {
+  t = clamp(t, ivec2(0), ivec2(uN) - 1);
+  float h = h0n(t);
+  return uLo.z + min(max(h, 0.0), texelFetch(tD, t, 0).r) * (uHi.z - uLo.z);
+}
+void main() {
+  if (vP.z < uLo.z - 0.5) discard;
+  ivec2 t = clamp(ivec2(vUV * uN), ivec2(0), ivec2(uN) - 1);
+  vec3 nrm;
+  if (vSkirt > 0.001) nrm = normalize(cross(dFdx(vP), dFdy(vP)));
+  else {
+    vec2 px = (uHi.xy - uLo.xy) / uN;
+    float gx = (hAt(t + ivec2(1, 0)) - hAt(t - ivec2(1, 0))) / (2.0 * px.x), gy = (hAt(t + ivec2(0, 1)) - hAt(t - ivec2(0, 1))) / (2.0 * px.y);
+    nrm = normalize(vec3(-gx, -gy, 1.0));
+  }
+  if (dot(nrm, uEye - vP) < 0.0) nrm = -nrm;
+  // which move cut it (none: the stock the setup started from); on a wall, the texel at its foot, so the
+  // colour is the move that cut the wall rather than speckles of the floor and the top
+  if (vSkirt < 0.001 && nrm.z < 0.6) {
+    ivec2 best = t; float bd = texelFetch(tD, t, 0).r;
+    for (int i = 0; i < 4; i++) {
+      ivec2 s = clamp(t + ivec2(i == 0 ? 1 : i == 1 ? -1 : 0, i == 2 ? 1 : i == 3 ? -1 : 0), ivec2(0), ivec2(uN) - 1);
+      float d = texelFetch(tD, s, 0).r;
+      if (d < bd) { bd = d; best = s; }
+    }
+    t = best;
+  }
+  vec4 c = texelFetch(tC, t, 0);
+  float k = floor(c.r * 255.0 + 0.5) + 256.0 * floor(c.g * 255.0 + 0.5) + 65536.0 * floor(c.b * 255.0 + 0.5);
+  bool cut = vSkirt < 0.001 && k < 16777215.0 && texelFetch(tD, t, 0).r < h0n(t);
+  vec3 base = vec3(0.79, 0.80, 0.83);
+  if (!cut) base = vSkirt > 0.001 ? vec3(0.54, 0.56, 0.60) : vec3(0.74, 0.69, 0.60);
+  else if (uMode == 2) { float l = texelFetch(tL, ivec2(int(mod(k, 2048.0)), int(k / 2048.0)), 0).r; base = l < 65535.0 ? uPal[int(mod(l, 8.0))] : base; }
+  if (cut && uNow - k < uFresh) base = mix(base, vec3(1.0, 0.62, 0.15), 0.65);
+  vec3 v = normalize(uEye - vP);
+  float diff = 0.45 * (0.5 + 0.5 * nrm.z) + 0.55 * max(dot(nrm, v), 0.0) + 0.35 * max(dot(nrm, uRake), 0.0);
+  float spec = pow(max(dot(reflect(-v, nrm), v), 0.0), 60.0) * 0.2;
+  oColour = vec4(base * diff + spec, 1.0);
+}`,
+    side: THREE.DoubleSide,
+  });
+  const show = new THREE.Mesh(grid, dispMat);
+  show.frustumCulled = false;
+  show.position.copy(work);
+  show.visible = false;
+  scene.add(show);
+  // the tool: its cutting end and the flutes above it, and the shank
+  const toolGroup = new THREE.Group(); toolGroup.visible = false; scene.add(toolGroup);
+  const toolMat = new THREE.MeshPhongMaterial({ color: 0xd9b25c, shininess: 80, transparent: true, opacity: 0.55, depthWrite: false });
+  const tools = PL.cutters.map(c => {
+    const [r, kind, p1, p2] = c, pts = [];
+    const h = rho => kind < 0.5 ? (rho <= r - p1 ? 0 : p1 - Math.sqrt(Math.max(p1 * p1 - (rho - r + p1) ** 2, 0))) : kind < 1.5 ? Math.max(rho - p1, 0) / Math.max(p2, 1e-9)
+      : (rho <= p1 * Math.cos(p2) ? p1 - Math.sqrt(Math.max(p1 * p1 - rho * rho, 0)) : p1 * (1 - Math.sin(p2)) + (rho - p1 * Math.cos(p2)) / Math.tan(p2));
+    for (let i = 0; i <= 24; i++) { const rho = r * i / 24; pts.push(new THREE.Vector2(rho, h(rho))); }
+    const top = Math.max(h(r), 0) + 4 * r;
+    pts.push(new THREE.Vector2(r, top), new THREE.Vector2(r * 0.95, top), new THREE.Vector2(r * 0.95, top + 6 * r), new THREE.Vector2(0, top + 6 * r));
+    const g = new THREE.LatheGeometry(pts, 40); g.rotateX(Math.PI / 2);
+    const m = new THREE.Mesh(g, toolMat); m.visible = false; toolGroup.add(m); return m;
+  });
+  toolGroup.position.copy(work);
+
+  function setup(res) {
+    const ex = hi.x - lo.x, ey = hi.y - lo.y;
+    nx = ex >= ey ? res : Math.max(1, Math.round(res * ex / ey));
+    ny = ey >= ex ? res : Math.max(1, Math.round(res * ey / ex));
+    if (rt) { rt.dispose(); rt.depthTexture.dispose(); }
+    rt = new THREE.WebGLRenderTarget(nx, ny, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false, stencilBuffer: false });
+    rt.depthTexture = new THREE.DepthTexture(nx, ny, THREE.FloatType);
+    cutMat.uniforms.uPx.value = Math.max(ex / nx, ey / ny);
+    dispMat.uniforms.tD.value = rt.depthTexture; dispMat.uniforms.tC.value = rt.texture; dispMat.uniforms.uN.value.set(nx, ny);
+    // the grid the surface is drawn on: up to 1024 a side, with a skirt down to the box's floor round it
+    const gx = Math.min(nx, 1024), gy = Math.min(ny, 1024), W = gx + 3, H = gy + 3;
+    const p = new Float32Array(W * H * 3);
+    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+      const o = 3 * (j * W + i), ii = Math.min(Math.max(i - 1, 0), gx), jj = Math.min(Math.max(j - 1, 0), gy);
+      p[o] = ii / gx; p[o + 1] = jj / gy; p[o + 2] = (i === 0 || j === 0 || i === W - 1 || j === H - 1) ? 1 : 0;
+    }
+    const idx = new Uint32Array((W - 1) * (H - 1) * 6);
+    let o = 0;
+    for (let j = 0; j < H - 1; j++) for (let i = 0; i < W - 1; i++) {
+      const a = j * W + i, b = a + 1, c = a + W, d = c + 1;
+      idx[o++] = a; idx[o++] = b; idx[o++] = d; idx[o++] = a; idx[o++] = d; idx[o++] = c;
+    }
+    grid.setAttribute('position', new THREE.BufferAttribute(p, 3));
+    grid.setIndex(new THREE.BufferAttribute(idx, 1));
+    play.done = -1;
+  }
+  function draw(target, sceneOf) {
+    const ac = renderer.autoClear; renderer.autoClear = false;
+    renderer.setRenderTarget(rt); renderer.render(sceneOf, cutCam); renderer.setRenderTarget(null);
+    renderer.autoClear = ac;
+  }
+  function moveAt(t) {
+    let a = 0, b = n;
+    while (b - a > 1) { const m = (a + b) >> 1; if (start[m] <= t) a = m; else b = m; }
+    return a;
+  }
+  // bring the height map to time t: from the start when going back, else just the moves since
+  function update() {
+    const t = Math.min(play.t, play.total), k = Math.min(moveAt(t), n - 1);
+    if (play.done < 0 || k < play.done) {
+      renderer.setRenderTarget(rt);
+      const cc = renderer.getClearColor(new THREE.Color()), ca = renderer.getClearAlpha();
+      renderer.setClearColor(0xffffff, 1); renderer.clear(true, true, false); renderer.setClearColor(cc, ca);
+      renderer.setRenderTarget(null);
+      play.done = 0;
+    }
+    if (k > play.done) { cutGeo.setDrawRange(6 * play.done, 6 * (k - play.done)); draw(rt, cutScene); play.done = k; }
+    // the move under way, as far as the tool has got (cut for good: it is inside what the whole move cuts)
+    const f = SEC[k] > 0 ? Math.min(1, (t - start[k]) / SEC[k]) : 1, c = cutter(k);
+    const tip = [0, 1, 2].map(j => A[3 * k + j] + (Bm[3 * k + j] - A[3 * k + j]) * f);
+    if (f > 0) {
+      for (let v = 0; v < 6; v++) {
+        q3[3 * v] = quad[v][0]; q3[3 * v + 1] = quad[v][1]; q3[3 * v + 2] = k;
+        for (let j = 0; j < 3; j++) { qa[3 * v + j] = A[3 * k + j]; qb[3 * v + j] = tip[j]; }
+        for (let j = 0; j < 4; j++) qt[4 * v + j] = c[j];
+      }
+      for (const a of ['position', 'aA', 'aB', 'aT']) partGeo.attributes[a].needsUpdate = true;
+      draw(rt, partScene);
+    }
+    play.k = k;
+    tools.forEach((m, i) => m.visible = i === CUT[k]);
+    toolGroup.children[CUT[k]] && toolGroup.children[CUT[k]].position.set(...tip);
+    dispMat.uniforms.uNow.value = k;
+    // the moves of about the last second of cutting light up
+    dispMat.uniforms.uFresh.value = Math.max(1, k - moveAt(Math.max(0, t - Math.max(1, 0.5 * play.speed))));
+    const l = LAB[k], mins = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+    $('tlabel').textContent = `${mins(t)} / ${mins(play.total)} · ${l < 65535 ? S.labels[l] : ''} · move ${k + 1} of ${n}`;
+    $('time').value = Math.round(t / Math.max(play.total, 1e-9) * 10000);
+  }
+  play.update = update;
+  showPlay = on => {
+    play.on = on; show.visible = on; toolGroup.visible = on; mesh.visible = !on; marker.visible = false; $('readout').hidden = true;
+    $('timeRow').hidden = !on;
+    if (on && !rt) setup(play.res);
+    document.querySelectorAll('#top [data-m]').forEach(b => b.classList.toggle('on', (b.dataset.m === 'play') === on));
+    paint();
+  };
+  play.setRes = r => { play.res = r; setup(r); render(); };
+  play.mode = () => { dispMat.uniforms.uMode.value = colour === 'operation' ? 2 : 1; };
+  play.eye = () => { dispMat.uniforms.uEye.value.copy(camera.position).sub(work); };
+  // the time line: the operations as coloured bands
+  const tl = $('bands'), ctx = tl.getContext('2d');
+  function bands() {
+    const w = tl.clientWidth, h = tl.clientHeight; tl.width = w; tl.height = h;
+    let k0 = 0;
+    for (let k = 1; k <= n; k++) {
+      if (k === n || LAB[k] !== LAB[k0]) {
+        const l = LAB[k0], c = l < 65535 ? S.colours[l % S.colours.length] : [120, 120, 120];
+        ctx.fillStyle = `rgb(${c.join(',')})`;
+        ctx.fillRect(start[k0] / play.total * w, 0, Math.max(1, (start[k] - start[k0]) / play.total * w), h);
+        k0 = k;
+      }
+    }
+  }
+  play.bands = bands;
+  $('time').oninput = e => { play.t = +e.target.value / 10000 * play.total; render(); };
+  $('play').onclick = () => {
+    play.playing = !play.playing;
+    if (play.playing && play.t >= play.total) play.t = 0;
+    $('play').textContent = play.playing ? 'Pause' : 'Play';
+    play.last = performance.now(); if (play.playing) requestAnimationFrame(tick);
+  };
+  $('speed').onchange = e => { play.speed = +e.target.value; };
+  $('res').onchange = e => play.setRes(+e.target.value);
+  // the whole setup in about a minute to start with
+  const speeds = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
+  play.speed = speeds.find(s => play.total / s <= 60) || 1000;
+  // it opens on the finished setup; Play runs it from the start
+  play.t = play.total;
+  $('speed').innerHTML = speeds.map(s => `<option value="${s}"${s === play.speed ? ' selected' : ''}>× ${s}</option>`).join('');
+  function tick(now) {
+    if (!play.playing) return;
+    play.t = Math.min(play.total, play.t + (now - play.last) / 1000 * play.speed);
+    play.last = now;
+    if (play.t >= play.total) { play.playing = false; $('play').textContent = 'Play'; }
+    render();
+    if (play.playing) requestAnimationFrame(tick);
+  }
+} else {
+  document.querySelectorAll('#top [data-m]').forEach(b => b.hidden = true);
 }
 
 // ---------------------------------------------------------------- summary
@@ -228,7 +633,7 @@ const ray = new THREE.Raycaster(), ptr = new THREE.Vector2();
 let down = null;
 canvas.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
 canvas.addEventListener('pointerup', e => {
-  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6 || play.on) return;
   const r = canvas.getBoundingClientRect();
   ptr.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
   ray.setFromCamera(ptr, camera);
@@ -257,13 +662,18 @@ function render() {
     camera.updateProjectionMatrix();
   }
   head.position.copy(camera.position).sub(controls.target);
+  // the summary stops above the bar at the bottom, whatever that holds
+  $('panel').style.bottom = ($('bottom').offsetHeight + 10) + 'px';
+  if (play.on) { play.eye(); play.update(); }
   renderer.render(scene, camera);
 }
 controls.addEventListener('change', render);
 addEventListener('resize', render);
 
 $('title').textContent = S.note;
-panel(); paint(); fit();
+panel(); fit();
+document.querySelectorAll('#top [data-m]').forEach(b => b.onclick = () => showPlay && showPlay(b.dataset.m === 'play'));
+if (showPlay) { showPlay(true); play.bands(); addEventListener('resize', play.bands); } else paint();
 if (innerWidth >= 900) { $('panel').hidden = false; $('sumb').classList.add('on'); }
 $('loading').hidden = true;
 render();

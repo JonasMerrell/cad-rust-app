@@ -40,7 +40,16 @@ the surface), *Deviation* (blue left on, red cut in, with a slider for the µm a
 (with a key). Tapping a spot reads its deviation in µm, the operation that cut it and where it is in work
 coordinates. Double-clicking orbits round that spot. The summary panel shows the largest cut-in and the most
 stock left, the share of the design within 10 and 50 µm, and the faces worst first; tapping one of them goes
-there. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
+there. *Playback* (the page opens on it) shows the setup's cuts happening: the moves are swept again in the browser,
+on the GPU (WebGL2), in order, into a height map over the box (1024, 2048 or 4096 pixels along its longer side:
+50 µm on a 100 mm part, 8 µm in a 16 mm box at 2048). Each move draws its footprint and every pixel takes the
+lowest its cutter's surface reaches there over the whole move, with the same envelope as the simulation, so
+the scallops, steps and rounds come out as they are cut. The colour target keeps which move cut each pixel, for
+the operation colours and the last moments' cuts, which glow orange. The map starts from the stock the setup
+gets: the stock box, or the top of what the setups before left, worked out by the simulation. Playing on runs
+only the moves since the last frame; going back starts again from the stock. The tool's cutting end moves with
+it, and the time line shows the operations, the time and the move. Playback is as the spindle sees the setup (a
+height map), so it doesn't show undercuts, which the result does. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
 comes from cdn.jsdelivr.net.
 
 ## How it works
