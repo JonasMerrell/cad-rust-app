@@ -305,7 +305,10 @@ fn detail_simulation_measures_what_is_left() {
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"cel": 0.1}}},
             {"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"range": 0.01}, "path": "hd.html"}},
             {"tool": "export_gcode", "args": {"cam": 0, "path": "hd.nc", "allow_problems": true}},
-            {"tool": "verify_gcode", "args": {"cam": 0, "path": "hd.nc", "detail": {}, "picture": "hd-gcode.png"}}
+            {"tool": "verify_gcode", "args": {"cam": 0, "path": "hd.nc", "detail": {}, "picture": "hd-gcode.png"}},
+            {"tool": "create_cam", "args": {"name": "Op 2", "follows": "Manufacture 1", "orient": "bottom"}},
+            {"tool": "cam_op", "args": {"cam": 1, "kind": "contour", "tool": 1}},
+            {"tool": "export_cam_simulation", "args": {"cam": 1, "detail": {}, "path": "hd2.html"}}
         ])
         .to_string(),
     )
@@ -343,6 +346,16 @@ fn detail_simulation_measures_what_is_left() {
         assert!(f["max_um"].as_f64().unwrap() < 1.5 && f["min_um"].as_f64().unwrap() > -1.5, "{f}");
     }
     assert!(dir.join("hd-gcode.png").exists());
+    // the page of a setup that follows another plays the whole job: op 1 from the stock, then op 2 from what it left
+    assert!(out[14]["result"]["exported"].is_string(), "{}", out[14]);
+    let html = std::fs::read_to_string(dir.join("hd2.html")).unwrap();
+    let data = html.split("window.HD = ").nth(1).and_then(|t| t.split("; window.BLOB64").next()).unwrap();
+    let play: Value = serde_json::from_str::<Value>(data).unwrap()["play"].clone();
+    let setups = play["setups"].as_array().unwrap();
+    assert_eq!(setups.len(), 2, "{play}");
+    assert_eq!((setups[0]["earlier"].as_bool(), setups[1]["earlier"].as_bool()), (Some(false), Some(true)));
+    assert!(setups.iter().all(|s| s["n"].as_u64().unwrap() > 0));
+    assert_eq!(play["n"].as_u64(), Some(setups[0]["n"].as_u64().unwrap() + setups[1]["n"].as_u64().unwrap()));
 }
 
 /// A Rhai script builds a feature tree, not baked solids: the saved document has the variables,
