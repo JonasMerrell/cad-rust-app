@@ -1854,6 +1854,11 @@ fn resume_enabled() -> bool {
     std::env::var_os("RCAD_NO_RESUME").is_none_or(|v| v.is_empty() || v == "0")
 }
 
+/// The Part Studios `doc`'s derived features bring parts in from.
+fn derived_from(doc: &Document) -> Vec<usize> {
+    doc.features.iter().filter_map(|f| if let Op::Derived { studio, .. } = &f.op { Some(*studio) } else { None }).collect()
+}
+
 /// The chained hashes of `doc`'s features (see `Resume`): what each one's result depends on.
 fn feature_hashes(doc: &Document, skip: &[FeatId]) -> Vec<u64> {
     use std::hash::Hasher;
@@ -1863,9 +1868,29 @@ fn feature_hashes(doc: &Document, skip: &[FeatId]) -> Vec<u64> {
     h.write(serde_json::to_string(&settings).unwrap_or_default().as_bytes());
     h.write(serde_json::to_string(skip).unwrap_or_default().as_bytes());
     if crate::build_cache::derives(doc) {
-        // Derived features read the other Part Studios
+        // Derived features read other Part Studios: those they name, and the ones those derive from. Only
+        // what they are built from counts. The list holds this document too, which changes with every step
+        // of a script (a feature added, a part named): hashing all of it made a Part Studio with a derived
+        // part build every feature again each time.
         if let Ok(st) = STUDIOS.lock() {
-            h.write(serde_json::to_string(&*st).unwrap_or_default().as_bytes());
+            let mut read: Vec<usize> = vec![];
+            let mut todo: Vec<usize> = derived_from(doc);
+            while let Some(i) = todo.pop() {
+                if !read.contains(&i) {
+                    read.push(i);
+                    if let Some(d) = st.get(i) {
+                        todo.extend(derived_from(d));
+                    }
+                }
+            }
+            read.sort_unstable();
+            for i in read {
+                h.write(&(i as u64).to_le_bytes());
+                if let Some(d) = st.get(i) {
+                    let built = Document { notes: vec![], parts: Default::default(), decals: vec![], hidden_defaults: vec![], view: Default::default(), ..d.clone() };
+                    h.write(serde_json::to_string(&built).unwrap_or_default().as_bytes());
+                }
+            }
         }
     }
     doc.features
@@ -4503,6 +4528,79 @@ mod derived_tests {
         *STUDIOS.lock().unwrap() = vec![c.clone()];
         let r = rebuild(&c, &[], |_| {});
         assert!(r.features[0].error.is_some());
+    }
+
+    /// A Part Studio with a derived part carries on from its last rebuild when a feature is added to it or one
+    /// of its parts is named (the studio list holds the studio itself, which changes with both), and starts
+    /// again when the studio it derives from is built differently.
+    #[test]
+    fn a_deriving_studio_resumes_until_what_it_derives_changes() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let cube = |depth: &str| {
+            let mut a = Document::default();
+            let mut s = Sketch::default();
+            let p: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].iter().map(|&(x, y)| s.add_point(DVec2::new(x, y))).collect();
+            for i in 0..4 {
+                s.add_curve(Geom::Line { a: p[i], b: p[(i + 1) % 4] }, false);
+            }
+            let sk = a.insert("S".into(), Op::Sketch { plane: Ref::OriginPlane { plane: OriginPlane::Top }, sketch: s, frame: Frame::TOP });
+            let mut e = Op::new_default("extrude").unwrap();
+            if let Op::Extrude { profiles, depth: d, .. } = &mut e {
+                profiles.push(Ref::Region { sketch: sk, point: [5.0, 5.0] });
+                *d = depth.into();
+            }
+            a.insert("E".into(), e);
+            a
+        };
+        let a = cube("10");
+        let mut b = Document::default();
+        let d = b.insert("D".into(), Op::Derived { studio: 0, bodies: vec![] });
+        let moved = |b: &mut Document, by: &str| {
+            let mut t = Op::new_default("transform").unwrap();
+            if let Op::Transform { bodies, direction, distance, copy, .. } = &mut t {
+                bodies.push(Ref::Body { body: (d, 0) });
+                *direction = Some(Ref::Axis { axis: 0 });
+                *distance = by.into();
+                *copy = true;
+            }
+            b.insert("T".into(), t);
+        };
+        moved(&mut b, "20");
+        *STUDIOS.lock().unwrap() = vec![a.clone(), b.clone()];
+        let first = feature_hashes(&b, &[]);
+        // a feature added
+        let mut b2 = b.clone();
+        moved(&mut b2, "40");
+        *STUDIOS.lock().unwrap() = vec![a.clone(), b2.clone()];
+        let added = feature_hashes(&b2, &[]);
+        assert_eq!(added[..2], first[..], "the features before the new one are as they were");
+        // a part named, in this studio and in the one it derives from
+        let mut b3 = b2.clone();
+        b3.parts.insert(crate::doc::body_key((d, 0)), crate::doc::PartProps { name: Some("Cube".into()), ..Default::default() });
+        let mut a3 = a.clone();
+        a3.parts.insert(crate::doc::body_key((2, 0)), crate::doc::PartProps { name: Some("Cube".into()), ..Default::default() });
+        *STUDIOS.lock().unwrap() = vec![a3, b3.clone()];
+        assert_eq!(feature_hashes(&b3, &[]), added, "names don't change what is built");
+        // the rebuilds themselves agree with one from scratch
+        RESUME.with_borrow_mut(|r| r.clear());
+        MESHES.set(None);
+        *STUDIOS.lock().unwrap() = vec![a.clone(), b.clone()];
+        rebuild(&b, &[], |_| {});
+        *STUDIOS.lock().unwrap() = vec![a.clone(), b2.clone()];
+        let resumed = rebuild(&b2, &[], |_| {});
+        RESUME.with_borrow_mut(|r| r.clear());
+        MESHES.set(None);
+        let fresh = rebuild(&b2, &[], |_| {});
+        assert_eq!(resumed.bodies.len(), 3);
+        assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap());
+        // the studio derived from built differently: nothing carries over
+        *STUDIOS.lock().unwrap() = vec![cube("12"), b2.clone()];
+        let changed = feature_hashes(&b2, &[]);
+        assert_ne!(changed[0], added[0]);
+        let r = rebuild(&b2, &[], |_| {});
+        assert!(r.bodies.iter().all(|x| (x.volume - 1200.0).abs() < 1e-6), "the derived parts follow");
+        RESUME.with_borrow_mut(|r| r.clear());
+        MESHES.set(None);
     }
 
     #[test]
