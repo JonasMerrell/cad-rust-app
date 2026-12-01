@@ -1,0 +1,99 @@
+# High-detail CAM simulation
+
+`simulate_cam` with `detail` shows what a setup, and the setups it follows, leave of the stock to the
+micrometre, and compares it with the design part. It is for judging how the part comes out: fillets,
+chamfers, engraving, scallops, thin walls, and the second setup's cuts on the first one's sides. The
+stock simulation (`simulate_cam` without `detail`, `verify_gcode`, the export gate and the feed
+schedule) is unchanged and still makes the crash, gouge and load checks.
+
+```json
+{"tool": "simulate_cam", "args": {"cam": 1, "detail": {}, "path": "whole.png"}}
+{"tool": "simulate_cam", "args": {"cam": 1, "detail": {"box": {"min": [3, 4, -5], "max": [8, 9, -0.4]}, "range": 0.02}, "path": "corner.png", "view": "iso_back_right"}}
+```
+
+- `box`: the region in this setup's work coordinates (default the whole stock). `cell`: the grid spacing in
+  mm, by default chosen for about 3 million triangles over the box: about 0.1–0.15 mm for a whole 80–100 mm
+  part and about 0.01 mm for a 5 mm box.
+- `upto_operation`: the stock as it is when that operation of this setup starts.
+- `colour`: the picture coloured by `deviation` (blue: stock left on, white: on size, red: cut in; `range` mm at
+  full colour, default 0.05) or by the `operation` that cut each surface. The box's own faces, where it cuts
+  through material, are grey.
+- The result: `largest_gouge` (µm, where, the operation and the face), `most_stock_left`, `overall` (the
+  share of the design's area cut in, within 10 µm, within 50 µm and with more stock than that), and the faces
+  worst first with their least, most, mean and RMS deviation in µm. Cuts by chamfer, deburr, trace, V-carve,
+  tap and thread operations are `intended_cut_um`, not gouges. Positions are in work coordinates.
+
+## As a web page
+
+`export_cam_simulation` with `detail` (the same `box`, `cell`, `upto_operation`, `spacing`, `range` and
+`colour`) writes the result as one self-contained `.html` page instead of the toolpath playback, and returns
+the same summary:
+
+```json
+{"tool": "export_cam_simulation", "args": {"cam": 1, "detail": {}, "path": "car-hd.html"}}
+{"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"box": {"min": [3, 4, -5], "max": [8, 9, -0.4]}, "range": 0.02}, "path": "corner.html"}}
+```
+
+The page shows the surface at the same detail as the pictures (about 1.5 million triangles, 6–14 MB), lit
+with a raking light so scallops and steps show. It has three colourings: *Finish* (plain metal, for reading
+the surface), *Deviation* (blue left on, red cut in, with a slider for the µm at full colour) and *Operation*
+(with a key). Tapping a spot reads its deviation in µm, the operation that cut it and where it is in work
+coordinates. Double-clicking orbits round that spot. The summary panel shows the largest cut-in and the most
+stock left, the share of the design within 10 and 50 µm, and the faces worst first; tapping one of them goes
+there. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
+comes from cdn.jsdelivr.net.
+
+## How it works
+
+Each setup cuts along its own spindle axis. Over a grid in that setup's frame (`cam_hd::envelope_cpu`)
+every grid point gets the lowest that any move's swept cutter reaches there, and the move that does it. This
+is the continuous sweep of the tool along the move (`Cutter::envelope`): the least, over the whole move, of the
+tip's height plus the cutter's height at that distance from its axis. That is closed form for flat ends and
+balls (a capsule), and a safeguarded Newton solve of a convex function for bull noses, cones and tapered balls.
+No tool positions are sampled along a move, so there are no cusps between samples, and arcs are exact to the
+toolpath's own points.
+
+A point of the part's space is cut away by a setup when it is above that sweep's surface. The grid only says
+which moves to ask: `Field::material` asks the moves recorded at the four grid points round the point for
+their exact surface there. Walls, floors and the crests between passes therefore come out where the moves
+put them, not on grid lines. At the edge of the cuts, where those points may have recorded other segments
+of a pass at the same depth, every move that reaches the point is asked. What is left of the stock is the
+first setup's stock box minus every setup's cut, worked out in 3D. A flipped or tilted setup is no different
+from the first one, and op 2's cuts show on op 1's sides. Cutters that reach under an overhang (slot,
+dovetail and thread mills) are swept as solids and tested directly, after CAMotics' ConicSweep (GPL-2.0-or-later).
+
+`cam_hd_mesh::surface` draws that material in a box with surface nets. It looks only at blocks of the grid
+the surface can pass through, bisects each grid crossing on the exact material test (so every vertex is on
+the surface to a thousandth of the spacing), and takes normals from the exact cuts. Memory goes with the
+surface, not the box's volume: the envelope grids are 2D, and a block nothing passes through is never filled in.
+
+`cam_hd_dev` compares with the design. The kernel's mesh is only within its meshing tolerance of the real
+surface (diagonal × 0.0008 and 8.6° per facet), so points on planes, cylinders, spheres, cones and tori are
+measured to the face's own surface. The cones' and tori's sizes are fitted to the mesh vertices, which lie on
+the real surface. Free-form faces are measured to their triangles. The face samples are measured along the
+face's normal, by bisection on the material test. A reading whose way along the normal runs along another
+face (at a face's edge) is left out.
+
+## Timings
+
+netdash, 12 threads of a Xeon E5-2650L v3 (shared with other jobs), CPU only:
+
+| job | moves | cell | triangles | envelope | surface | compare | total |
+|---|---|---|---|---|---|---|---|
+| Eclipse car op 1 (DMC2 bench) | 19 437 | 0.10 mm | 1.62 M | 0.34 s | 1.47 s | 0.56 s | 2.4 s |
+| Eclipse car op 1 + op 2 | 71 470 | 0.10 mm | 1.13 M | 1.08 s | 2.29 s | 0.51 s | 4.0 s |
+| Eclipse car roof, 16 × 16 × 8 mm box | 71 470 | 0.036 mm | 1.42 M | 0.69 s | 2.09 s | 0.36 s | 3.2 s |
+| mould block (examples/cam-3d) | 40 125 | 0.15 mm | 1.48 M | 0.52 s | 1.43 s | 0.39 s | 2.4 s |
+| mould pocket corner, 8 mm box | 40 125 | 0.023 mm | 1.39 M | 0.23 s | 1.27 s | 0.14 s | 1.6 s |
+| 30 × 20 part, fillets and engraving | 14 735 | 0.056 mm | 1.55 M | 0.23 s | 1.53 s | 0.30 s | 2.1 s |
+| its pocket corner, 5 mm box | 14 735 | 0.014 mm | 1.49 M | 0.14 s | 1.34 s | 0.14 s | 1.6 s |
+| its engraving, 7 × 5 mm box | 14 735 | 0.012 mm | 1.41 M | 0.39 s | 1.13 s | 0.06 s | 1.6 s |
+
+The envelope, the part that grows with the number of moves, is under a tenth to a third of the time. The
+surface, which grows with the number of triangles, is most of it.
+
+## What it found
+
+- The mould's waterline cuts its rounded corners (tori) 13 µm and its vertical rounds 7 µm inside the true
+  surface, at 8.5 µm and at 4 µm cells alike. The toolpaths are computed on the part's mesh, whose facets sit
+  r·(1 − cos 4.3°) inside a convex round: about 14 µm on a 5 mm radius. The stock simulation can't show that.
