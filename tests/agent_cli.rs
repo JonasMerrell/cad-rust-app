@@ -331,6 +331,8 @@ fn detail_simulation_measures_what_is_left() {
     assert!((page["most_stock_left"]["um"].as_f64().unwrap() - 250.0).abs() < 0.5, "{page}");
     let html = std::fs::read_to_string(dir.join("hd.html")).unwrap();
     assert!(html.contains("window.HD = ") && html.contains("\"range\":0.01") && html.contains("most_stock_left") && !html.contains("/*__DATA__*/"));
+    // with the moves to play back
+    assert!(html.contains("\"play\":{") && html.contains("\"earlier\":false"), "no playback in the page");
 }
 
 /// A Rhai script builds a feature tree, not baked solids: the saved document has the variables,

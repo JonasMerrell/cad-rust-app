@@ -682,7 +682,7 @@ mod tests {
         // a 10 mm flat facing at z = 8.012 across, then a ball dipping 30 µm into it at x = 20
         let flat = Tool { id: 1, kind: ToolKind::Flat, diameter: 10.0, flute_length: 20.0, stickout: 30.0, ..Default::default() };
         let ball = Tool { id: 2, kind: ToolKind::Ball, diameter: 4.0, flute_length: 20.0, stickout: 30.0, ..Default::default() };
-        let mut s = Setup { rot: DMat3::IDENTITY, segs: vec![], first: 0, path_ops: vec![1, 2], path_intended: vec![false, false] };
+        let mut s = Setup { rot: DMat3::IDENTITY, segs: vec![], first: 0, path_ops: vec![1, 2], path_intended: vec![false, false], secs: vec![] };
         let mut add = |a: DVec3, b: DVec3, c: u32| s.segs.push(Seg { a, b, cutter: c, path: c });
         for k in 0..6 {
             let y = -2.0 + k as f64 * 4.5;

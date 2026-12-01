@@ -40,8 +40,36 @@ the surface), *Deviation* (blue left on, red cut in, with a slider for the µm a
 (with a key). Tapping a spot reads its deviation in µm, the operation that cut it and where it is in work
 coordinates. Double-clicking orbits round that spot. The summary panel shows the largest cut-in and the most
 stock left, the share of the design within 10 and 50 µm, and the faces worst first; tapping one of them goes
-there. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
+there. *Playback* (the page opens on it) shows the setup's cuts happening: the moves are swept again in the browser,
+on the GPU (WebGL2), in order, into a height map over the box (1024, 2048 or 4096 pixels along its longer side:
+50 µm on a 100 mm part, 8 µm in a 16 mm box at 2048). Each move draws its footprint and every pixel takes the
+lowest its cutter's surface reaches there over the whole move, with the same envelope as the simulation, so
+the scallops, steps and rounds come out as they are cut. The colour target keeps which move cut each pixel, for
+the operation colours and the last moments' cuts, which glow orange. The map starts from the stock the setup
+gets: the stock box, or the top of what the setups before left, worked out by the simulation. Playing on runs
+only the moves since the last frame; going back starts again from the stock. The tool's cutting end moves with
+it, and the time line shows the operations, the time and the move. Playback is as the spindle sees the setup (a
+height map), so it doesn't show undercuts, which the result does. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
 comes from cdn.jsdelivr.net.
+
+## In the editor
+
+The Manufacture tab's **High detail** button (next to *Simulate*; also in the command palette) shows the same
+result in the view, for the open setup and the setups it follows. It runs in the background once the
+toolpaths are made, and again when the setup changes (the last result stays up while the new one runs).
+The card at the right has:
+
+- *Finish*, *Deviation* and *Operation* colourings; for deviation a slider for the µm at full colour and the
+  colour key, for operations the key of every operation in the chain.
+- *Up to*: a slider over this setup's operations, to see the part before or after any of them.
+- *Zoom box…*: drag a rectangle over the view and the simulation runs again in that region (through its whole
+  depth) at a finer grid, about 2 million triangles over the box, so a 5 mm corner comes out at 10–15 µm.
+  *Whole part* goes back.
+- Clicking the surface reads it: the deviation in µm, the operation that cut it and the spot in work
+  coordinates.
+- The largest cut-in, the most stock left, the share of the design within 10 and 50 µm, and the worst faces;
+  clicking one goes there and marks it.
+- *Save as web page…* writes the page described above, with the colouring and range picked.
 
 ## How it works
 

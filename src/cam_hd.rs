@@ -382,6 +382,8 @@ pub struct Setup {
     pub path_ops: Vec<u64>,
     /// Toolpaths that cut into the part on purpose (chamfers, edge breaks, engraving, threads).
     pub path_intended: Vec<bool>,
+    /// Each move's time, s (for playback; may be shorter than `segs`).
+    pub secs: Vec<f32>,
 }
 
 /// The job: the stock and every setup's moves, in the part's own coordinates (the Part Studio's).
@@ -419,6 +421,8 @@ impl Job {
             let mut segs = vec![];
             let mut path_ops = vec![];
             let mut path_intended = vec![];
+            let mut secs: Vec<f32> = vec![];
+            let rapid = if cam.rapid_rate > 0.0 { cam.rapid_rate } else { 5000.0 };
             for (pi, tp) in paths.iter().enumerate() {
                 path_ops.push(tp.op);
                 use crate::cam::OpKind as K;
@@ -437,25 +441,26 @@ impl Job {
                     None => usize::MAX,
                 };
                 for m in &tp.moves {
-                    let mut push = |a: DVec3, b: DVec3| {
+                    let mut push = |a: DVec3, b: DVec3, feed: f64| {
                         if ci != usize::MAX && a != b {
                             segs.push(Seg { a, b, cutter: ci as u32, path: pi as u32 });
+                            secs.push(((b - a).length() / feed.max(1.0) * 60.0) as f32);
                         }
                     };
                     match *m {
                         Move::Rapid(p) => {
-                            push(pos, DVec3::from(p));
+                            push(pos, DVec3::from(p), rapid);
                             pos = DVec3::from(p);
                         }
-                        Move::Feed(p, _) => {
-                            push(pos, DVec3::from(p));
+                        Move::Feed(p, f) => {
+                            push(pos, DVec3::from(p), f);
                             pos = DVec3::from(p);
                         }
                         Move::Tap { z, r, .. } => {
                             let down = DVec3::new(pos.x, pos.y, z);
-                            push(pos, down);
+                            push(pos, down, 300.0);
                             let up = DVec3::new(pos.x, pos.y, r);
-                            push(down, up);
+                            push(down, up, 300.0);
                             pos = up;
                         }
                         Move::Dwell(_) => {}
@@ -463,7 +468,7 @@ impl Job {
                 }
             }
             let n = segs.len() as u32;
-            out.push(Setup { rot: part.rot, segs, first, path_ops, path_intended });
+            out.push(Setup { rot: part.rot, segs, first, path_ops, path_intended, secs });
             first += n;
         }
         Job { stock, setups: out, cutters }
@@ -1032,7 +1037,7 @@ mod tests {
         // a 40 x 20 x 10 block, a 6 mm flat cutting a slot 2 deep along X at y = 10, from the top
         let mut cam = Cam::default();
         cam.tools.push(Tool { id: 1, kind: ToolKind::Flat, diameter: 6.0, flute_length: 20.0, stickout: 30.0, ..Default::default() });
-        let mut s = Setup { rot: DMat3::IDENTITY, segs: vec![], first: 0, path_ops: vec![1], path_intended: vec![false] };
+        let mut s = Setup { rot: DMat3::IDENTITY, segs: vec![], first: 0, path_ops: vec![1], path_intended: vec![false], secs: vec![] };
         let mut add = |a: DVec3, b: DVec3| s.segs.push(Seg { a, b, cutter: 0, path: 0 });
         add(DVec3::new(-5.0, 10.0, 15.0), DVec3::new(-5.0, 10.0, 8.0));
         add(DVec3::new(-5.0, 10.0, 8.0), DVec3::new(45.0, 10.0, 8.0));

@@ -19,7 +19,7 @@ use crate::sketch::{Constraint, Dim, Frame, Geom, Id, Sketch};
 use crate::worker::KernelClient;
 
 #[path = "agent_cam.rs"]
-mod cam;
+pub(crate) mod cam;
 #[path = "agent_ws.rs"]
 mod ws;
 #[path = "agent_fea.rs"]

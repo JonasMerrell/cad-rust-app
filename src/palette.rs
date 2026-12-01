@@ -72,7 +72,14 @@ fn commands(app: &App) -> Vec<Cmd> {
             let label = if app.doc.view.hide_sketches { "Show all sketches" } else { "Hide all sketches" };
             v.push(cmd(label, "View", "sketch", Some("Shift+K"), "hide show sketches visibility", Action::Run(|a| a.toggle_hide_sketches())));
             let label = if app.doc.view.hide_refs { "Show reference geometry" } else { "Hide reference geometry" };
-            v.push(cmd(label, "View", "planeSheet", Some("Shift+P"), "hide show planes origin axes helix construction reference visibility", Action::Run(|a| a.toggle_hide_refs())));
+            v.push(cmd(
+                label,
+                "View",
+                "planeSheet",
+                Some("Shift+P"),
+                "hide show planes origin axes helix construction reference visibility",
+                Action::Run(|a| a.toggle_hide_refs()),
+            ));
             v.push(cmd(
                 "X-ray",
                 "View",
@@ -225,36 +232,79 @@ fn commands(app: &App) -> Vec<Cmd> {
                 v.push(cmd(k.label(), "Operation", crate::cam_ui::kind_icon(k), None, "toolpath add", Action::CamOp(k)));
             }
             v.push(cmd("Simulate", "Manufacture", "camSim", None, "play stock check crash", Action::Run(crate::cam_ui::toggle_sim)));
+            v.push(cmd("High-detail simulation", "Manufacture", "camHd", None, "micrometre deviation gouge stock left finish scallop zoom", Action::Run(crate::cam_hd_ui::toggle)));
             v.push(cmd("Export G-code…", "Manufacture", "camGcode", None, "post nc gcode save", Action::Run(crate::cam_ui::export_dialog)));
             v.push(cmd("Simulation web page…", "Manufacture", "camWebSim", None, "export html browser share playback animation", Action::Run(crate::cam_ui::web_sim_dialog)));
             v.push(cmd("Setup sheet…", "Manufacture", "camSheet", None, "print operator html", Action::Run(crate::cam_ui::sheet_dialog)));
             v.push(cmd("Tool library", "Manufacture", "camTools", None, "tools import fusion", Action::Run(|a| a.cam.library_open = true)));
         }
         Tab::Assembly(_) => {
-            v.push(cmd("Standard parts…", "Assembly", "library", None, "screw bolt nut washer bearing pin dowel motor stepper nema extrusion iso din content library", Action::Run(crate::stdparts_ui::open_standard)));
+            v.push(cmd(
+                "Standard parts…",
+                "Assembly",
+                "library",
+                None,
+                "screw bolt nut washer bearing pin dowel motor stepper nema extrusion iso din content library",
+                Action::Run(crate::stdparts_ui::open_standard),
+            ));
             v.push(cmd("Insert from GrabCAD…", "Assembly", "import", None, "download step zip model library", Action::Run(crate::stdparts_ui::open_grabcad)));
-            v.push(cmd("Insert from McMaster-Carr…", "Assembly", "import", None, "mcmaster carr mcmaster-carr part number catalog catalogue step download screw fastener", Action::Run(crate::stdparts_ui::open_mcmaster)));
+            v.push(cmd(
+                "Insert from McMaster-Carr…",
+                "Assembly",
+                "import",
+                None,
+                "mcmaster carr mcmaster-carr part number catalog catalogue step download screw fastener",
+                Action::Run(crate::stdparts_ui::open_mcmaster),
+            ));
             let label = if app.isolation.is_some() { "Exit isolate" } else { "Isolate selected instances" };
             v.push(cmd(label, "View", "isolate", Some("I"), "only show hide others focus solo parts", Action::Run(crate::asm_ui::toggle_isolate)));
             v.push(cmd("Hide / show selected instances", "View", "eyeOff", Some("H"), "hide show visibility eye parts", Action::Run(crate::asm_ui::toggle_hide_selected)));
             v.push(cmd("Show all instances", "View", "eye", Some("Shift+H"), "unhide show hidden visibility eye parts", Action::Run(crate::asm_ui::show_all)));
             if app.asm.sel.len() > 1 {
-                v.push(cmd("Group selected instances", "Assembly", "group", Some("Ctrl+G"), "group rigid together combine lock move as one body", Action::Run(crate::asm_ui::group_selected)));
+                v.push(cmd(
+                    "Group selected instances",
+                    "Assembly",
+                    "group",
+                    Some("Ctrl+G"),
+                    "group rigid together combine lock move as one body",
+                    Action::Run(crate::asm_ui::group_selected),
+                ));
             }
             if crate::asm_ui::asm(app).is_some_and(|a| a.groups.iter().any(|g| g.members.iter().any(|m| app.asm.sel.contains(m)))) {
                 v.push(cmd("Ungroup", "Assembly", "ungroup", Some("Ctrl+Shift+G"), "ungroup dissolve split group rigid", Action::Run(crate::asm_ui::ungroup_selected)));
             }
             if app.asm.sel.len() == 1 {
-                v.push(cmd("Open selected part", "Assembly", "partStudio", None, "edit go to part studio source sub-assembly jump", Action::Run(|a| {
-                    if let Some(&id) = a.asm.sel.first() {
-                        crate::asm_ui::open_part(a, id, None);
-                    }
-                })));
+                v.push(cmd(
+                    "Open selected part",
+                    "Assembly",
+                    "partStudio",
+                    None,
+                    "edit go to part studio source sub-assembly jump",
+                    Action::Run(|a| {
+                        if let Some(&id) = a.asm.sel.first() {
+                            crate::asm_ui::open_part(a, id, None);
+                        }
+                    }),
+                ));
             }
         }
         Tab::Sim(_) => {
-            v.push(cmd("Fixed support", "Simulation", "feaFixed", None, "fea constraint hold clamp", Action::Run(|a| crate::fea_ui::add_support(a, crate::fea::SupportKind::Fixed))));
-            v.push(cmd("Roller support", "Simulation", "feaRoller", None, "fea constraint slide symmetry", Action::Run(|a| crate::fea_ui::add_support(a, crate::fea::SupportKind::Roller))));
+            v.push(cmd(
+                "Fixed support",
+                "Simulation",
+                "feaFixed",
+                None,
+                "fea constraint hold clamp",
+                Action::Run(|a| crate::fea_ui::add_support(a, crate::fea::SupportKind::Fixed)),
+            ));
+            v.push(cmd(
+                "Roller support",
+                "Simulation",
+                "feaRoller",
+                None,
+                "fea constraint slide symmetry",
+                Action::Run(|a| crate::fea_ui::add_support(a, crate::fea::SupportKind::Roller)),
+            ));
             v.push(cmd("Force", "Simulation", "feaForce", None, "fea load", Action::Run(|a| crate::fea_ui::add_load(a, crate::fea::LoadKind::Force))));
             v.push(cmd("Pressure", "Simulation", "feaPressure", None, "fea load", Action::Run(|a| crate::fea_ui::add_load(a, crate::fea::LoadKind::Pressure))));
             v.push(cmd("Gravity", "Simulation", "feaGravity", None, "fea load weight acceleration", Action::Run(|a| crate::fea_ui::add_load(a, crate::fea::LoadKind::Gravity))));
@@ -287,14 +337,7 @@ fn commands(app: &App) -> Vec<Cmd> {
     }
     v.push(cmd("Screenshot (PNG)…", "File", "export", None, "image picture save", Action::Run(|a| a.session.screenshot = true)));
     let theme = if app.dark { "Light mode" } else { "Dark mode" };
-    v.push(cmd(
-        theme,
-        "Theme",
-        if app.dark { "sun" } else { "moon" },
-        None,
-        "theme dark light colours appearance",
-        Action::Run(|a| a.session.toggle_dark = true),
-    ));
+    v.push(cmd(theme, "Theme", if app.dark { "sun" } else { "moon" }, None, "theme dark light colours appearance", Action::Run(|a| a.session.toggle_dark = true)));
     v.push(cmd("Keyboard shortcuts", "Help", "keyboard", Some("F1"), "keys help hotkeys list", Action::Run(|a| a.session.show_shortcuts = true)));
     v.push(cmd("New document", "File", "file", Some("Ctrl+N"), "new part blank start", Action::Run(|a| a.guard(crate::session::Pending::New))));
     v.push(cmd("Version control (git)", "File", "branch", None, "git github history commit push pull track changes versions repository", Action::Run(crate::vcs_ui::toggle)));
@@ -302,7 +345,14 @@ fn commands(app: &App) -> Vec<Cmd> {
         v.push(cmd(format!("Open {}", p.name), "Web", "globe", None, "web page browser mainsail fluidd klipper printer cnc machine webcam status", Action::Web(i)));
     }
     v.push(cmd("Web pages…", "Web", "globe", None, "web page browser mainsail printer cnc address url list edit settings", Action::Run(crate::web_pages::open_editor)));
-    v.push(cmd("Open from another computer…", "File", "desktop", None, "netdash remote network lan computer receiver pair server share open save", Action::Run(crate::remote_ui::open_window)));
+    v.push(cmd(
+        "Open from another computer…",
+        "File",
+        "desktop",
+        None,
+        "netdash remote network lan computer receiver pair server share open save",
+        Action::Run(crate::remote_ui::open_window),
+    ));
     v.push(cmd("Open from GitHub…", "File", "branch", None, "github clone repository project sync another computer device download", Action::Run(crate::github_ui::open_repos)));
     v.push(cmd("GitHub account", "File", "branch", None, "github sign in login link account token oauth sign out", Action::Run(crate::github_ui::open_account)));
     v.push(cmd("Sync with GitHub", "File", "branch", None, "github sync push pull fetch merge remote", Action::Run(crate::vcs_ui::sync_now)));
@@ -483,33 +533,33 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
             // about 12 rows, scrolling for more
             let rows = egui::ScrollArea::vertical().max_height(12.0 * 26.0).auto_shrink([false, true]).show(ui, |ui| {
-            let mut run = None;
-            for (k, c) in list.iter().enumerate() {
-                let sel = k == app.palette.sel;
-                let resp = ui
-                    .horizontal(|ui| {
-                        ui.add(crate::icons::image(&c.icon, 16.0).tint(theme::text()));
-                        let b = ui.add(egui::Button::selectable(sel, RichText::new(&c.label).size(13.0)));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(k) = &c.keys {
-                                ui.label(RichText::new(k).color(theme::muted()).size(11.5).monospace());
-                            }
-                            ui.label(RichText::new(c.group).color(theme::muted()).size(11.5));
-                        });
-                        b
-                    })
-                    .inner;
-                if resp.clicked() {
-                    run = Some(c.clone());
+                let mut run = None;
+                for (k, c) in list.iter().enumerate() {
+                    let sel = k == app.palette.sel;
+                    let resp = ui
+                        .horizontal(|ui| {
+                            ui.add(crate::icons::image(&c.icon, 16.0).tint(theme::text()));
+                            let b = ui.add(egui::Button::selectable(sel, RichText::new(&c.label).size(13.0)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(k) = &c.keys {
+                                    ui.label(RichText::new(k).color(theme::muted()).size(11.5).monospace());
+                                }
+                                ui.label(RichText::new(c.group).color(theme::muted()).size(11.5));
+                            });
+                            b
+                        })
+                        .inner;
+                    if resp.clicked() {
+                        run = Some(c.clone());
+                    }
+                    if sel && moved {
+                        resp.scroll_to_me(None);
+                    }
+                    if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                        app.palette.sel = k;
+                    }
                 }
-                if sel && moved {
-                    resp.scroll_to_me(None);
-                }
-                if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-                    app.palette.sel = k;
-                }
-            }
-            run
+                run
             });
             if rows.inner.is_some() {
                 run = rows.inner;

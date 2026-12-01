@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn a_slotted_block_is_closed_and_has_the_right_volume() {
         let t = Tool { id: 1, kind: ToolKind::Ball, diameter: 6.0, flute_length: 20.0, stickout: 30.0, ..Default::default() };
-        let mut s = Setup { rot: DMat3::IDENTITY, segs: vec![], first: 0, path_ops: vec![1], path_intended: vec![false] };
+        let mut s = Setup { rot: DMat3::IDENTITY, segs: vec![], first: 0, path_ops: vec![1], path_intended: vec![false], secs: vec![] };
         for (a, b) in [
             (DVec3::new(-5.0, 10.0, 15.0), DVec3::new(-5.0, 10.0, 8.0)),
             (DVec3::new(-5.0, 10.0, 8.0), DVec3::new(45.0, 10.0, 8.0)),

@@ -19,8 +19,9 @@ use crate::render::{SceneData, ViewportCallback};
 use crate::theme::{self, vp};
 use crate::workspace::Tab;
 
-/// Result of a background job: input key, part, toolpaths, the stock the setup starts from and its carried stock box.
-type Job = (u64, Arc<Part>, Vec<Toolpath>, Option<Arc<StockMap>>, Option<[[f64; 3]; 2]>);
+/// Result of a background job: input key, part, toolpaths, the stock the setup starts from, its carried stock
+/// box and the setups it follows as they were built.
+type Job = (u64, Arc<Part>, Vec<Toolpath>, Option<Arc<StockMap>>, Option<[[f64; 3]; 2]>, Arc<Vec<(Cam, Part, Vec<Toolpath>)>>);
 
 #[derive(Default)]
 pub struct CamUi {
@@ -31,6 +32,10 @@ pub struct CamUi {
     pub paths: Vec<Toolpath>,
     /// Stock left by the setups this one carries on from.
     pub stock_in: Option<Arc<StockMap>>,
+    /// The setups this one carries on from as they were built, first to last (for the high-detail view).
+    pub earlier: Arc<Vec<(Cam, Part, Vec<Toolpath>)>>,
+    /// The high-detail view.
+    pub hd: crate::cam_hd_ui::HdUi,
     job: Option<(u64, Receiver<Job>)>,
     pub computing: bool,
     pub sel_op: Option<u64>,
@@ -285,12 +290,13 @@ fn input_key(cams: &[Cam], ci: usize, input: &PartInput) -> u64 {
 /// Keep the toolpaths up to date: start a background job when the setup or the parts change.
 fn refresh(app: &mut App, ctx: &egui::Context) {
     if let Some((k, rx)) = &app.cam.job {
-        if let Ok((key, part, paths, stock_in, carried)) = rx.try_recv() {
+        if let Ok((key, part, paths, stock_in, carried, earlier)) = rx.try_recv() {
             if key == *k {
                 app.cam.key = key;
                 app.cam.part = Some(part);
                 app.cam.paths = paths;
                 app.cam.stock_in = stock_in;
+                app.cam.earlier = earlier;
                 if let Some(c) = cam_mut(app) {
                     c.stock.carried = carried;
                 }
@@ -330,12 +336,12 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
     let ctx = ctx.clone();
     let mut cams = app.ws.cams.clone();
     std::thread::spawn(move || {
-        let linked = cam_paths::link_setups_each(&mut cams, ci, &|k| inputs.get(&k).cloned().unwrap_or_else(|| input.clone()));
+        let linked = cam_paths::link_setups_built(&mut cams, ci, &|k| inputs.get(&k).cloned().unwrap_or_else(|| input.clone()));
         let c = &cams[ci];
         let part = Part::from_input(&input, c);
-        let (stock_in, err) = match linked {
-            Ok(s) => (s, jaws_err),
-            Err(e) => (None, Some(e)),
+        let (stock_in, earlier, err) = match linked {
+            Ok((s, b)) => (s, b, jaws_err),
+            Err(e) => (None, vec![], Some(e)),
         };
         let mut paths = cam_paths::generate_from(c, &part, stock_in.as_ref());
         if let Some(e) = err {
@@ -343,7 +349,7 @@ fn refresh(app: &mut App, ctx: &egui::Context) {
                 p.warnings.insert(0, e.clone());
             }
         }
-        let _ = tx.send((key, Arc::new(part), paths, stock_in.map(Arc::new), c.stock.carried));
+        let _ = tx.send((key, Arc::new(part), paths, stock_in.map(Arc::new), c.stock.carried, Arc::new(earlier)));
         ctx.request_repaint();
     });
 }
@@ -367,7 +373,14 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         }
     });
     App::group(ui, |ui| {
-        for (k, icon) in [(OpKind::Adaptive, "camAdaptive"), (OpKind::Parallel, "camParallel"), (OpKind::Waterline, "camWaterline"), (OpKind::Scallop, "camScallop"), (OpKind::Pencil, "camPencil"), (OpKind::Deburr, "camDeburr")] {
+        for (k, icon) in [
+            (OpKind::Adaptive, "camAdaptive"),
+            (OpKind::Parallel, "camParallel"),
+            (OpKind::Waterline, "camWaterline"),
+            (OpKind::Scallop, "camScallop"),
+            (OpKind::Pencil, "camPencil"),
+            (OpKind::Deburr, "camDeburr"),
+        ] {
             if app.tool_button(ui, icon, k.label(), k.description(), matches!(k, OpKind::Adaptive | OpKind::Parallel), false, true).clicked() {
                 add_op(app, k);
             }
@@ -394,16 +407,64 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         if app.tool_button(ui, "camSim", "Simulate", "Play the toolpaths on the stock and check for crashes", true, on, !app.cam.paths.is_empty()).clicked() {
             toggle_sim(app);
         }
+        let on = app.cam.hd.on;
+        if app
+            .tool_button(
+                ui,
+                "camHd",
+                "High detail",
+                "Sweep every move exactly and show what the setup leaves at micrometres: deviation from the design, the operation that cut each spot, the finish",
+                true,
+                on,
+                !app.cam.paths.is_empty(),
+            )
+            .clicked()
+        {
+            crate::cam_hd_ui::toggle(app);
+        }
         if app.tool_button(ui, "camGcode", "G-code", "Export G-code for the machine", true, false, !app.cam.paths.is_empty()).clicked() {
             export_dialog(app);
         }
-        if app.tool_button(ui, "camGcode", "Send to rcnc", "Load the G-code, its tools and its setup sheet in rcnc, the CNC controller, running on this computer", true, false, !app.cam.paths.is_empty()).clicked() {
+        if app
+            .tool_button(
+                ui,
+                "camGcode",
+                "Send to rcnc",
+                "Load the G-code, its tools and its setup sheet in rcnc, the CNC controller, running on this computer",
+                true,
+                false,
+                !app.cam.paths.is_empty(),
+            )
+            .clicked()
+        {
             send_to_rcnc(app);
         }
-        if app.tool_button(ui, "camWebSim", "Web page", "Save the simulation as a web page that plays it back in any browser: stock, tool, toolpath, fixtures and machine", true, false, !app.cam.paths.is_empty()).clicked() {
+        if app
+            .tool_button(
+                ui,
+                "camWebSim",
+                "Web page",
+                "Save the simulation as a web page that plays it back in any browser: stock, tool, toolpath, fixtures and machine",
+                true,
+                false,
+                !app.cam.paths.is_empty(),
+            )
+            .clicked()
+        {
             web_sim_dialog(app);
         }
-        if app.tool_button(ui, "camSheet", "Setup sheet", "Save a setup sheet for the operator: stock, work zero, fixtures, tools and operations", true, false, !app.cam.paths.is_empty()).clicked() {
+        if app
+            .tool_button(
+                ui,
+                "camSheet",
+                "Setup sheet",
+                "Save a setup sheet for the operator: stock, work zero, fixtures, tools and operations",
+                true,
+                false,
+                !app.cam.paths.is_empty(),
+            )
+            .clicked()
+        {
             sheet_dialog(app);
         }
     });
@@ -415,6 +476,9 @@ pub(crate) fn toggle_sim(app: &mut App) {
     }
     app.cam.sim_on = !app.cam.sim_on;
     app.cam.scene_dirty = true;
+    if app.cam.sim_on {
+        app.cam.hd.on = false;
+    }
     if app.cam.sim_on && app.cam.sim.is_none() {
         start_sim(app, true);
         load_kept_sim(app);
@@ -656,7 +720,18 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 /// `trail` is room kept at the right for buttons (shown when hovered or picked, or always with `keep`);
 /// returns the row, whether its arrow was clicked and where the buttons go.
 #[allow(clippy::too_many_arguments)]
-fn tree_row(ui: &mut Ui, depth: u8, fold: Option<bool>, icon: &str, name: &str, note: &str, sel: bool, dim: bool, trail: f32, keep: bool) -> (egui::Response, bool, Option<egui::Rect>) {
+fn tree_row(
+    ui: &mut Ui,
+    depth: u8,
+    fold: Option<bool>,
+    icon: &str,
+    name: &str,
+    note: &str,
+    sel: bool,
+    dim: bool,
+    trail: f32,
+    keep: bool,
+) -> (egui::Response, bool, Option<egui::Rect>) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
     let over = ui.rect_contains_pointer(rect);
     let p = ui.painter_at(rect);
@@ -836,288 +911,306 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
         let c = &mut app.ws.cams[ci];
         let jaw_tab = !c.jaws_of.is_empty();
         if page == Page::Part {
-        if jaw_tab {
-            ui.label(RichText::new(format!("Machines the soft jaws of {}.", c.jaws_of)).strong());
+            if jaw_tab {
+                ui.label(RichText::new(format!("Machines the soft jaws of {}.", c.jaws_of)).strong());
+                ui.label(
+                    RichText::new(
+                        "Clamp both jaw blanks in the vise on a spacer as wide as the jaws' gap, tops level. The work zero is on top of the blanks, in the middle of the gap.",
+                    )
+                    .color(theme::muted())
+                    .size(12.0),
+                );
+                if ui.button(format!("Go to {}", c.jaws_of)).clicked() {
+                    goto = Some(c.jaws_of.clone());
+                }
+            }
+            if !jaw_tab {
+                row(ui, "Part Studio", |ui| {
+                    egui::ComboBox::from_id_salt("cam-studio").selected_text(studios.get(c.studio).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+                        for (i, s) in studios.iter().enumerate() {
+                            if ui.selectable_value(&mut c.studio, i, s).changed() {
+                                c.bodies.clear();
+                                need_build = Some(i);
+                            }
+                        }
+                    });
+                });
+                if bodies.len() > 1 {
+                    row(ui, "Parts", |ui| {
+                        ui.vertical(|ui| {
+                            for (id, name) in &bodies {
+                                let mut on = c.bodies.is_empty() || c.bodies.contains(id);
+                                if ui.checkbox(&mut on, name).changed() {
+                                    if c.bodies.is_empty() {
+                                        c.bodies = bodies.iter().map(|b| b.0).collect();
+                                    }
+                                    if on {
+                                        c.bodies.push(*id);
+                                    } else {
+                                        c.bodies.retain(|b| b != id);
+                                    }
+                                    if c.bodies.len() == bodies.len() {
+                                        c.bodies.clear();
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+                row(ui, "Up direction", |ui| {
+                    egui::ComboBox::from_id_salt("cam-orient").selected_text(c.orient.clone()).show_ui(ui, |ui| {
+                        for o in cam::ORIENTS {
+                            ui.selectable_value(&mut c.orient, o.to_string(), o).on_hover_text(format!("The part's {o} faces the spindle"));
+                        }
+                    });
+                });
+                row(ui, "Tilt (3+2)", |ui| {
+                    for (k, axis) in ["X", "Y"].iter().enumerate() {
+                        ui.add(egui::DragValue::new(&mut c.tilt[k]).speed(0.1).range(-90.0..=90.0).suffix("°").prefix(format!("{axis} ")))
+                            .on_hover_text(format!("Tilt the part about the setup's {axis} axis (angle block, tilting vise, compound-angle bore)"));
+                    }
+                });
+            }
+        }
+        if page == Page::WorkZero {
+            row(ui, "Work zero", |ui| {
+                egui::ComboBox::from_id_salt("cam-origin").width(150.0).selected_text(c.origin.label()).show_ui(ui, |ui| {
+                    for o in Origin::ALL {
+                        ui.selectable_value(&mut c.origin, o, o.label());
+                    }
+                });
+            });
+        }
+        if page == Page::Part {
+            if !jaw_tab {
+                row(ui, "Starts from", |ui| {
+                    let label = if c.follows.is_empty() { "fresh stock".to_string() } else { format!("what {} leaves", c.follows) };
+                    egui::ComboBox::from_id_salt("cam-follows").width(150.0).selected_text(label).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.follows, String::new(), "fresh stock");
+                        for n in &others {
+                            ui.selectable_value(&mut c.follows, n.clone(), format!("what {n} leaves"))
+                                .on_hover_text("Carry on from that setup's leftover stock: flip the part and machine the other side");
+                        }
+                    });
+                });
+                if ui.button("New setup from here").on_hover_text("Add a setup that carries on from this one's leftover stock, with the part flipped over").clicked() {
+                    new_setup = true;
+                }
+            }
+        }
+        if page == Page::Stock {
+            let mut fixed = c.stock.size.is_some();
+            if !c.follows.is_empty() {
+                ui.label(RichText::new(format!("The stock is what {} leaves.", c.follows)).color(theme::muted()).size(12.0));
+            } else {
+                row(ui, "Stock", |ui| {
+                    if ui.radio(!fixed, "margins").clicked() {
+                        fixed = false;
+                    }
+                    if ui.radio(fixed, "fixed size").clicked() {
+                        fixed = true;
+                    }
+                });
+                if fixed != c.stock.size.is_some() {
+                    c.stock.size = if fixed {
+                        app.cam
+                            .part
+                            .as_ref()
+                            .map(|p| {
+                                let s = p.hi - p.lo;
+                                [(s.x + 2.0 * c.stock.side).ceil(), (s.y + 2.0 * c.stock.side).ceil(), (s.z + c.stock.top + c.stock.bottom).ceil()]
+                            })
+                            .or(Some([100.0, 100.0, 20.0]))
+                    } else {
+                        None
+                    };
+                }
+                let mut standard = false;
+                match &mut c.stock.size {
+                    Some(s) => {
+                        row(ui, "Size X/Y/Z", |ui| {
+                            for v in s.iter_mut() {
+                                ui.add(egui::DragValue::new(v).range(0.1..=10000.0).speed(0.5).max_decimals(2));
+                            }
+                        });
+                        num(ui, "Below part", &mut c.stock.bottom, " mm", 0.0..=1000.0, 0.1);
+                        row(ui, "", |ui| {
+                            standard = ui
+                                .add_enabled(app.cam.part.is_some(), egui::Button::new("Standard stock size"))
+                                .on_hover_text("The smallest standard plate or bar the part fits in, with the part's stock allowances, faced evenly top and bottom")
+                                .clicked();
+                        });
+                    }
+                    None => {
+                        num(ui, "Sides", &mut c.stock.side, " mm", 0.0..=1000.0, 0.1);
+                        num(ui, "Top", &mut c.stock.top, " mm", 0.0..=1000.0, 0.1);
+                        num(ui, "Bottom", &mut c.stock.bottom, " mm", 0.0..=1000.0, 0.1);
+                    }
+                }
+                if let (true, Some(p)) = (standard, app.cam.part.as_ref()) {
+                    let e = p.hi - p.lo;
+                    let (size, below) = crate::stock_size::for_setup([e.x, e.y, e.z], &stock_pref, imperial);
+                    c.stock.size = Some(size);
+                    c.stock.bottom = below;
+                }
+            }
+            row(ui, "Material", |ui| {
+                egui::ComboBox::from_id_salt("cam-material").selected_text(c.stock.material.clone()).show_ui(ui, |ui| {
+                    for m in cam::MATERIALS {
+                        ui.selectable_value(&mut c.stock.material, m.0.to_string(), m.0);
+                    }
+                });
+            });
+        }
+        if page == Page::WorkZero {
+            num(ui, "Clearance", &mut c.clearance, " mm", 1.0..=500.0, 0.5);
+            num(ui, "Retract", &mut c.retract, " mm", 0.1..=100.0, 0.1);
+        }
+        if page == Page::Fixtures {
             ui.label(
-                RichText::new("Clamp both jaw blanks in the vise on a spacer as wide as the jaws' gap, tops level. The work zero is on top of the blanks, in the middle of the gap.")
+                RichText::new("Clamps, vise jaws and screws as boxes in work coordinates: toolpaths lift over them and the simulation flags any hit.")
                     .color(theme::muted())
                     .size(12.0),
             );
-            if ui.button(format!("Go to {}", c.jaws_of)).clicked() {
-                goto = Some(c.jaws_of.clone());
+            let mut gone = None;
+            for (k, f) in c.fixtures.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(140.0));
+                    if ui.small_button("✕").on_hover_text("Remove this fixture").clicked() {
+                        gone = Some(k);
+                    }
+                });
+                row(ui, "From X/Y/Z", |ui| {
+                    for v in f.min.iter_mut() {
+                        ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2));
+                    }
+                });
+                row(ui, "To X/Y/Z", |ui| {
+                    for v in f.max.iter_mut() {
+                        ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2));
+                    }
+                });
             }
-        }
-        if !jaw_tab {
-        row(ui, "Part Studio", |ui| {
-            egui::ComboBox::from_id_salt("cam-studio").selected_text(studios.get(c.studio).cloned().unwrap_or_default()).show_ui(ui, |ui| {
-                for (i, s) in studios.iter().enumerate() {
-                    if ui.selectable_value(&mut c.studio, i, s).changed() {
-                        c.bodies.clear();
-                        need_build = Some(i);
+            if let Some(k) = gone {
+                c.fixtures.remove(k);
+            }
+            let mut add = None;
+            egui::ComboBox::from_id_salt("cam-fixture-add").selected_text("Add a fixture").width(150.0).show_ui(ui, |ui| {
+                for (n, size) in cam::FIXTURES {
+                    if ui.selectable_label(false, n).clicked() {
+                        add = Some((n, size));
                     }
                 }
             });
-        });
-        if bodies.len() > 1 {
-            row(ui, "Parts", |ui| {
-                ui.vertical(|ui| {
-                    for (id, name) in &bodies {
-                        let mut on = c.bodies.is_empty() || c.bodies.contains(id);
-                        if ui.checkbox(&mut on, name).changed() {
-                            if c.bodies.is_empty() {
-                                c.bodies = bodies.iter().map(|b| b.0).collect();
-                            }
-                            if on {
-                                c.bodies.push(*id);
-                            } else {
-                                c.bodies.retain(|b| b != id);
-                            }
-                            if c.bodies.len() == bodies.len() {
-                                c.bodies.clear();
-                            }
+            if let Some((n, size)) = add {
+                c.fixtures.push(match &app.cam.part {
+                    Some(p) => cam::place_fixture(n, size, cam_paths::stock_box(c, p), cam_paths::work_origin(c, p), c.fixtures.len()),
+                    None => cam::Fixture { name: n.into(), min: [0.0; 3], max: size },
+                });
+            }
+            if !jaw_tab {
+                ui.add_space(4.0);
+                ui.label(RichText::new("SOFT JAWS").color(theme::muted()).size(11.0).strong())
+                    .on_hover_text("Vise jaws with a pocket machined to the part's shape, for holding it by a side that is already machined (usually after flipping it)");
+                let mut on = c.soft_jaws.is_some();
+                if ui.checkbox(&mut on, "Hold the part in soft jaws").changed() {
+                    c.soft_jaws = on.then(|| {
+                        let mut sj = cam::SoftJaws::default();
+                        // a third of the part's height, at most 8 mm
+                        if let Some(p) = &app.cam.part {
+                            sj.grip = ((p.hi.z - p.lo.z) / 3.0).clamp(1.0, 8.0).round();
                         }
-                    }
-                });
-            });
-        }
-        row(ui, "Up direction", |ui| {
-            egui::ComboBox::from_id_salt("cam-orient").selected_text(c.orient.clone()).show_ui(ui, |ui| {
-                for o in cam::ORIENTS {
-                    ui.selectable_value(&mut c.orient, o.to_string(), o).on_hover_text(format!("The part's {o} faces the spindle"));
+                        sj
+                    });
                 }
-            });
-        });
-        row(ui, "Tilt (3+2)", |ui| {
-            for (k, axis) in ["X", "Y"].iter().enumerate() {
-                ui.add(egui::DragValue::new(&mut c.tilt[k]).speed(0.1).range(-90.0..=90.0).suffix("°").prefix(format!("{axis} ")))
-                    .on_hover_text(format!("Tilt the part about the setup's {axis} axis (angle block, tilting vise, compound-angle bore)"));
-            }
-        });
-        }
-        }
-        if page == Page::WorkZero {
-        row(ui, "Work zero", |ui| {
-            egui::ComboBox::from_id_salt("cam-origin").width(150.0).selected_text(c.origin.label()).show_ui(ui, |ui| {
-                for o in Origin::ALL {
-                    ui.selectable_value(&mut c.origin, o, o.label());
-                }
-            });
-        });
-        }
-        if page == Page::Part {
-        if !jaw_tab {
-        row(ui, "Starts from", |ui| {
-            let label = if c.follows.is_empty() { "fresh stock".to_string() } else { format!("what {} leaves", c.follows) };
-            egui::ComboBox::from_id_salt("cam-follows").width(150.0).selected_text(label).show_ui(ui, |ui| {
-                ui.selectable_value(&mut c.follows, String::new(), "fresh stock");
-                for n in &others {
-                    ui.selectable_value(&mut c.follows, n.clone(), format!("what {n} leaves")).on_hover_text("Carry on from that setup's leftover stock: flip the part and machine the other side");
-                }
-            });
-        });
-        if ui.button("New setup from here").on_hover_text("Add a setup that carries on from this one's leftover stock, with the part flipped over").clicked() {
-            new_setup = true;
-        }
-        }
-        }
-        if page == Page::Stock {
-        let mut fixed = c.stock.size.is_some();
-        if !c.follows.is_empty() {
-            ui.label(RichText::new(format!("The stock is what {} leaves.", c.follows)).color(theme::muted()).size(12.0));
-        } else {
-        row(ui, "Stock", |ui| {
-            if ui.radio(!fixed, "margins").clicked() {
-                fixed = false;
-            }
-            if ui.radio(fixed, "fixed size").clicked() {
-                fixed = true;
-            }
-        });
-        if fixed != c.stock.size.is_some() {
-            c.stock.size = if fixed {
-                app.cam
-                    .part
-                    .as_ref()
-                    .map(|p| {
-                        let s = p.hi - p.lo;
-                        [(s.x + 2.0 * c.stock.side).ceil(), (s.y + 2.0 * c.stock.side).ceil(), (s.z + c.stock.top + c.stock.bottom).ceil()]
-                    })
-                    .or(Some([100.0, 100.0, 20.0]))
-            } else {
-                None
-            };
-        }
-        let mut standard = false;
-        match &mut c.stock.size {
-            Some(s) => {
-                row(ui, "Size X/Y/Z", |ui| {
-                    for v in s.iter_mut() {
-                        ui.add(egui::DragValue::new(v).range(0.1..=10000.0).speed(0.5).max_decimals(2));
-                    }
-                });
-                num(ui, "Below part", &mut c.stock.bottom, " mm", 0.0..=1000.0, 0.1);
-                row(ui, "", |ui| {
-                    standard = ui
-                        .add_enabled(app.cam.part.is_some(), egui::Button::new("Standard stock size"))
-                        .on_hover_text("The smallest standard plate or bar the part fits in, with the part's stock allowances, faced evenly top and bottom")
-                        .clicked();
-                });
-            }
-            None => {
-                num(ui, "Sides", &mut c.stock.side, " mm", 0.0..=1000.0, 0.1);
-                num(ui, "Top", &mut c.stock.top, " mm", 0.0..=1000.0, 0.1);
-                num(ui, "Bottom", &mut c.stock.bottom, " mm", 0.0..=1000.0, 0.1);
-            }
-        }
-        if let (true, Some(p)) = (standard, app.cam.part.as_ref()) {
-            let e = p.hi - p.lo;
-            let (size, below) = crate::stock_size::for_setup([e.x, e.y, e.z], &stock_pref, imperial);
-            c.stock.size = Some(size);
-            c.stock.bottom = below;
-        }
-        }
-        row(ui, "Material", |ui| {
-            egui::ComboBox::from_id_salt("cam-material").selected_text(c.stock.material.clone()).show_ui(ui, |ui| {
-                for m in cam::MATERIALS {
-                    ui.selectable_value(&mut c.stock.material, m.0.to_string(), m.0);
-                }
-            });
-        });
-        }
-        if page == Page::WorkZero {
-        num(ui, "Clearance", &mut c.clearance, " mm", 1.0..=500.0, 0.5);
-        num(ui, "Retract", &mut c.retract, " mm", 0.1..=100.0, 0.1);
-        }
-        if page == Page::Fixtures {
-        ui.label(RichText::new("Clamps, vise jaws and screws as boxes in work coordinates: toolpaths lift over them and the simulation flags any hit.").color(theme::muted()).size(12.0));
-        let mut gone = None;
-        for (k, f) in c.fixtures.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(140.0));
-                if ui.small_button("✕").on_hover_text("Remove this fixture").clicked() {
-                    gone = Some(k);
-                }
-            });
-            row(ui, "From X/Y/Z", |ui| {
-                for v in f.min.iter_mut() {
-                    ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2));
-                }
-            });
-            row(ui, "To X/Y/Z", |ui| {
-                for v in f.max.iter_mut() {
-                    ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2));
-                }
-            });
-        }
-        if let Some(k) = gone {
-            c.fixtures.remove(k);
-        }
-        let mut add = None;
-        egui::ComboBox::from_id_salt("cam-fixture-add").selected_text("Add a fixture").width(150.0).show_ui(ui, |ui| {
-            for (n, size) in cam::FIXTURES {
-                if ui.selectable_label(false, n).clicked() {
-                    add = Some((n, size));
-                }
-            }
-        });
-        if let Some((n, size)) = add {
-            c.fixtures.push(match &app.cam.part {
-                Some(p) => cam::place_fixture(n, size, cam_paths::stock_box(c, p), cam_paths::work_origin(c, p), c.fixtures.len()),
-                None => cam::Fixture { name: n.into(), min: [0.0; 3], max: size },
-            });
-        }
-        if !jaw_tab {
-            ui.add_space(4.0);
-            ui.label(RichText::new("SOFT JAWS").color(theme::muted()).size(11.0).strong())
-                .on_hover_text("Vise jaws with a pocket machined to the part's shape, for holding it by a side that is already machined (usually after flipping it)");
-            let mut on = c.soft_jaws.is_some();
-            if ui.checkbox(&mut on, "Hold the part in soft jaws").changed() {
-                c.soft_jaws = on.then(|| {
-                    let mut sj = cam::SoftJaws::default();
-                    // a third of the part's height, at most 8 mm
-                    if let Some(p) = &app.cam.part {
-                        sj.grip = ((p.hi.z - p.lo.z) / 3.0).clamp(1.0, 8.0).round();
-                    }
-                    sj
-                });
-            }
-            if let Some(sj) = &mut c.soft_jaws {
-                row(ui, "Blank X/Y/Z", |ui| {
-                    ui.add(egui::DragValue::new(&mut sj.width).range(5.0..=1000.0).speed(0.5).max_decimals(2)).on_hover_text("Along the vise");
-                    ui.add(egui::DragValue::new(&mut sj.thickness).range(3.0..=200.0).speed(0.5).max_decimals(2)).on_hover_text("Front to back, each jaw");
-                    ui.add(egui::DragValue::new(&mut sj.height).range(3.0..=200.0).speed(0.5).max_decimals(2)).on_hover_text("Height");
-                });
-                row(ui, "Mounting", |ui| {
-                    let label = sj.mount.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "plain blanks".into());
-                    egui::ComboBox::from_id_salt("cam-jaw-mount").selected_text(label).show_ui(ui, |ui| {
-                        if ui.selectable_label(sj.mount.is_none(), "plain blanks").clicked() {
-                            sj.mount = None;
-                        }
-                        for m in cam::JAW_MOUNTS {
-                            let on = sj.mount.as_ref().is_some_and(|x| x.name == m.0);
-                            if ui.selectable_label(on, m.0).clicked() && !on {
-                                if let Some((mount, w, t)) = cam::jaw_mount(m.1) {
-                                    sj.mount = Some(mount);
-                                    sj.width = w;
-                                    sj.thickness = t;
+                if let Some(sj) = &mut c.soft_jaws {
+                    row(ui, "Blank X/Y/Z", |ui| {
+                        ui.add(egui::DragValue::new(&mut sj.width).range(5.0..=1000.0).speed(0.5).max_decimals(2)).on_hover_text("Along the vise");
+                        ui.add(egui::DragValue::new(&mut sj.thickness).range(3.0..=200.0).speed(0.5).max_decimals(2)).on_hover_text("Front to back, each jaw");
+                        ui.add(egui::DragValue::new(&mut sj.height).range(3.0..=200.0).speed(0.5).max_decimals(2)).on_hover_text("Height");
+                    });
+                    row(ui, "Mounting", |ui| {
+                        let label = sj.mount.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "plain blanks".into());
+                        egui::ComboBox::from_id_salt("cam-jaw-mount").selected_text(label).show_ui(ui, |ui| {
+                            if ui.selectable_label(sj.mount.is_none(), "plain blanks").clicked() {
+                                sj.mount = None;
+                            }
+                            for m in cam::JAW_MOUNTS {
+                                let on = sj.mount.as_ref().is_some_and(|x| x.name == m.0);
+                                if ui.selectable_label(on, m.0).clicked() && !on {
+                                    if let Some((mount, w, t)) = cam::jaw_mount(m.1) {
+                                        sj.mount = Some(mount);
+                                        sj.width = w;
+                                        sj.thickness = t;
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
-                });
-                if let Some(m) = &mut sj.mount {
-                    row(ui, "Holes at X", |ui| {
-                        // the text as typed while editing (a lone "-" doesn't parse yet)
-                        let id = egui::Id::new("cam-jaw-holes");
-                        let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| m.holes.iter().map(|x| cam::fmt_mm(*x)).collect::<Vec<_>>().join(", "));
-                        let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(140.0)).on_hover_text("Hole centres along the jaw from its middle, mm, comma separated");
-                        if r.changed() {
-                            m.holes = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-                        }
-                        let focused = r.has_focus();
-                        ui.data_mut(|d| if focused { d.insert_temp(id, text); } else { d.remove::<String>(id); });
-                    });
-                    num(ui, "Holes from grip face", &mut m.inset, " mm", 0.0..=200.0, 0.1);
-                    row(ui, "Drill / c'bore Ø", |ui| {
-                        ui.add(egui::DragValue::new(&mut m.drill).range(0.0..=50.0).speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text("Through hole");
-                        ui.add(egui::DragValue::new(&mut m.cbore).range(0.0..=60.0).speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text("Counterbore for the screw head");
-                    });
-                    num(ui, "Under the head", &mut m.seat, " mm", 0.0..=200.0, 0.1);
-                }
-                num(ui, "Grip depth", &mut sj.grip, " mm", 0.5..=200.0, 0.1);
-                if sj.printed && sj.one_piece {
-                    num(ui, "Slit", &mut sj.gap, " mm", 0.0..=100.0, 0.1);
-                    num(ui, "Slit stops above base", &mut sj.web, " mm", 0.0..=200.0, 0.1);
-                    num(ui, "Slit end rounds", &mut sj.flare, " mm", 0.0..=50.0, 0.1);
-                } else {
-                    num(ui, "Gap", &mut sj.gap, " mm", 0.0..=100.0, 0.1);
-                }
-                if ui.checkbox(&mut sj.printed, "3D printed").on_hover_text("Print the jaws instead of machining them: no reliefs for a cutter, and they go to a Part Studio to export as STEP").changed() {
-                    sj.clearance = if sj.printed { 0.15 } else { 0.05 };
-                }
-                if sj.printed {
+                    if let Some(m) = &mut sj.mount {
+                        row(ui, "Holes at X", |ui| {
+                            // the text as typed while editing (a lone "-" doesn't parse yet)
+                            let id = egui::Id::new("cam-jaw-holes");
+                            let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| m.holes.iter().map(|x| cam::fmt_mm(*x)).collect::<Vec<_>>().join(", "));
+                            let r =
+                                ui.add(egui::TextEdit::singleline(&mut text).desired_width(140.0)).on_hover_text("Hole centres along the jaw from its middle, mm, comma separated");
+                            if r.changed() {
+                                m.holes = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                            }
+                            let focused = r.has_focus();
+                            ui.data_mut(|d| {
+                                if focused {
+                                    d.insert_temp(id, text);
+                                } else {
+                                    d.remove::<String>(id);
+                                }
+                            });
+                        });
+                        num(ui, "Holes from grip face", &mut m.inset, " mm", 0.0..=200.0, 0.1);
+                        row(ui, "Drill / c'bore Ø", |ui| {
+                            ui.add(egui::DragValue::new(&mut m.drill).range(0.0..=50.0).speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text("Through hole");
+                            ui.add(egui::DragValue::new(&mut m.cbore).range(0.0..=60.0).speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text("Counterbore for the screw head");
+                        });
+                        num(ui, "Under the head", &mut m.seat, " mm", 0.0..=200.0, 0.1);
+                    }
+                    num(ui, "Grip depth", &mut sj.grip, " mm", 0.5..=200.0, 0.1);
+                    if sj.printed && sj.one_piece {
+                        num(ui, "Slit", &mut sj.gap, " mm", 0.0..=100.0, 0.1);
+                        num(ui, "Slit stops above base", &mut sj.web, " mm", 0.0..=200.0, 0.1);
+                        num(ui, "Slit end rounds", &mut sj.flare, " mm", 0.0..=50.0, 0.1);
+                    } else {
+                        num(ui, "Gap", &mut sj.gap, " mm", 0.0..=100.0, 0.1);
+                    }
                     if ui
+                        .checkbox(&mut sj.printed, "3D printed")
+                        .on_hover_text("Print the jaws instead of machining them: no reliefs for a cutter, and they go to a Part Studio to export as STEP")
+                        .changed()
+                    {
+                        sj.clearance = if sj.printed { 0.15 } else { 0.05 };
+                    }
+                    if sj.printed {
+                        if ui
                         .checkbox(&mut sj.one_piece, "One block")
                         .on_hover_text("Print one block instead of two jaws: it goes in between the vise jaws, sits on the vise bed and is squeezed round the part, with a slit down the middle so it closes on it")
                         .changed()
                     {
                         sj.gap = if sj.one_piece { 1.0 } else { 4.0 };
                     }
-                }
-                num(ui, "Clearance", &mut sj.clearance, " mm", 0.0..=2.0, 0.01);
-                if !sj.printed {
-                    num(ui, "Cutter Ø", &mut sj.cutter, " mm", 0.5..=40.0, 0.1);
-                }
-                if !sj.printed {
-                    row(ui, "Jaw material", |ui| {
-                        egui::ComboBox::from_id_salt("cam-jaw-material").selected_text(sj.material.clone()).show_ui(ui, |ui| {
-                            for m in cam::MATERIALS {
-                                ui.selectable_value(&mut sj.material, m.0.to_string(), m.0);
-                            }
+                    }
+                    num(ui, "Clearance", &mut sj.clearance, " mm", 0.0..=2.0, 0.01);
+                    if !sj.printed {
+                        num(ui, "Cutter Ø", &mut sj.cutter, " mm", 0.5..=40.0, 0.1);
+                    }
+                    if !sj.printed {
+                        row(ui, "Jaw material", |ui| {
+                            egui::ComboBox::from_id_salt("cam-jaw-material").selected_text(sj.material.clone()).show_ui(ui, |ui| {
+                                for m in cam::MATERIALS {
+                                    ui.selectable_value(&mut sj.material, m.0.to_string(), m.0);
+                                }
+                            });
                         });
-                    });
-                }
-                ui.label(
+                    }
+                    ui.label(
                     RichText::new(if sj.printed {
                         "The vise closes along Y. The pocket is the part's outline below the jaw tops plus the clearance; the gap is left between the jaws so they can squeeze the part."
                     } else {
@@ -1126,78 +1219,83 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
                         .color(theme::muted())
                         .size(12.0),
                 );
-            }
-            if c.soft_jaws.is_some() {
-                if let Some(j) = app.cam.part.as_ref().and_then(|p| crate::cam_jaws::jaws(c, p)) {
-                    for w in &j.warnings {
-                        ui.label(RichText::new(w.trim_start_matches("soft jaws: ")).color(theme::error_soft()).size(12.0));
+                }
+                if c.soft_jaws.is_some() {
+                    if let Some(j) = app.cam.part.as_ref().and_then(|p| crate::cam_jaws::jaws(c, p)) {
+                        for w in &j.warnings {
+                            ui.label(RichText::new(w.trim_start_matches("soft jaws: ")).color(theme::error_soft()).size(12.0));
+                        }
+                    }
+                    if c.soft_jaws.as_ref().map(|j| j.printed).unwrap_or(false) {
+                        if ui
+                            .button("Make printable jaws")
+                            .on_hover_text("Put both jaws in a Part Studio, standing on their bases with the pocket up, to export as STEP for the slicer")
+                            .clicked()
+                        {
+                            print_jaws = true;
+                        }
+                    } else if ui.button("Machine the jaws").on_hover_text("Open the Manufacture tab that cuts the pocket in the jaw blanks (made the first time)").clicked() {
+                        make_jaws = true;
                     }
                 }
-                if c.soft_jaws.as_ref().map(|j| j.printed).unwrap_or(false) {
-                    if ui.button("Make printable jaws").on_hover_text("Put both jaws in a Part Studio, standing on their bases with the pocket up, to export as STEP for the slicer").clicked() {
-                        print_jaws = true;
-                    }
-                } else if ui.button("Machine the jaws").on_hover_text("Open the Manufacture tab that cuts the pocket in the jaw blanks (made the first time)").clicked() {
-                    make_jaws = true;
-                }
             }
-        }
         }
         if page == Page::Machine {
-        row(ui, "Machine", |ui| {
-            let label = if c.machine.name.is_empty() { "custom".to_string() } else { c.machine.name.clone() };
-            egui::ComboBox::from_id_salt("cam-machine").width(150.0).selected_text(label).show_ui(ui, |ui| {
-                for m in cam::MACHINES {
-                    if ui.selectable_label(c.machine.name == m.0, m.0).clicked() {
-                        cam::set_machine(c, m.0);
+            row(ui, "Machine", |ui| {
+                let label = if c.machine.name.is_empty() { "custom".to_string() } else { c.machine.name.clone() };
+                egui::ComboBox::from_id_salt("cam-machine").width(150.0).selected_text(label).show_ui(ui, |ui| {
+                    for m in cam::MACHINES {
+                        if ui.selectable_label(c.machine.name == m.0, m.0).clicked() {
+                            cam::set_machine(c, m.0);
+                        }
                     }
+                });
+            });
+            machine_act = crate::cam_machine_ui::setup_rows(ui, c, importing);
+            let before = (c.machine.clone(), c.max_rpm, c.rapid_rate);
+            row(ui, "Controller", |ui| {
+                egui::ComboBox::from_id_salt("cam-post").selected_text(cam::POSTS.iter().find(|p| p.0 == c.post).map(|p| p.1).unwrap_or("GRBL")).show_ui(ui, |ui| {
+                    for (k, l) in cam::POSTS {
+                        ui.selectable_value(&mut c.post, k.to_string(), l);
+                    }
+                });
+            });
+            row(ui, "Travel X/Y/Z", |ui| {
+                for v in c.machine.travel.iter_mut() {
+                    ui.add(limit_value(v, "")).on_hover_text("Travel the toolpaths are checked against; not set: no check");
                 }
             });
-        });
-        machine_act = crate::cam_machine_ui::setup_rows(ui, c, importing);
-        let before = (c.machine.clone(), c.max_rpm, c.rapid_rate);
-        row(ui, "Controller", |ui| {
-            egui::ComboBox::from_id_salt("cam-post").selected_text(cam::POSTS.iter().find(|p| p.0 == c.post).map(|p| p.1).unwrap_or("GRBL")).show_ui(ui, |ui| {
-                for (k, l) in cam::POSTS {
-                    ui.selectable_value(&mut c.post, k.to_string(), l);
-                }
+            num(ui, "Max spindle", &mut c.max_rpm, " rpm", 1000.0..=100000.0, 100.0);
+            num(ui, "Min spindle", &mut c.min_rpm, " rpm", 0.0..=100000.0, 100.0);
+            row(ui, "Max feed", |ui| {
+                ui.add(limit_value(&mut c.machine.max_feed, " mm/min")).on_hover_text("Feeds above this are capped; not set: no cap");
             });
-        });
-        row(ui, "Travel X/Y/Z", |ui| {
-            for v in c.machine.travel.iter_mut() {
-                ui.add(limit_value(v, "")).on_hover_text("Travel the toolpaths are checked against; not set: no check");
-            }
-        });
-        num(ui, "Max spindle", &mut c.max_rpm, " rpm", 1000.0..=100000.0, 100.0);
-        num(ui, "Min spindle", &mut c.min_rpm, " rpm", 0.0..=100000.0, 100.0);
-        row(ui, "Max feed", |ui| {
-            ui.add(limit_value(&mut c.machine.max_feed, " mm/min")).on_hover_text("Feeds above this are capped; not set: no cap");
-        });
-        num(ui, "Rapid X/Y", &mut c.rapid_rate, " mm/min", 100.0..=100000.0, 50.0);
-        row(ui, "Rapid Z", |ui| {
-            ui.add(limit_value(&mut c.machine.rapid_z, " mm/min")).on_hover_text("Z rapid rate for cycle times; not set: same as Rapid X/Y");
-        });
-        num(ui, "Spin-up wait", &mut c.machine.spin_up, " s", 0.0..=60.0, 0.5);
-        row(ui, "Max chamfer cut", |ui| {
-            ui.add(
-                egui::DragValue::new(&mut c.machine.max_chamfer_cut)
-                    .range(0.0..=20.0)
-                    .speed(0.01)
-                    .max_decimals(2)
-                    .custom_formatter(|x, _| if x == 0.0 { "no check".into() } else { format!("{} mm", cam::fmt_mm(x)) }),
-            )
-            .on_hover_text("The widest chamfer a chamfer mill, V-bit or spot drill may take in one pass; the simulation flags a pass that takes more. 0: no check");
-        });
-        coolant_combo(ui, "cam-setup-coolant", &mut c.coolant, "auto (flood on metal)");
-        ui.checkbox(&mut c.machine.tool_changer, "Automatic tool changer").on_hover_text("Without one the program stops (M0) with a message for you to change tools");
-        ui.checkbox(&mut c.arcs, "Arcs in the G-code (G2/G3)").on_hover_text("Write arcs where the toolpath runs along circles: shorter files and smoother motion than many short lines");
-        row(ui, "Tool probing", |ui| {
-            let label = |m: &str| match m {
-                "plate" => "touch plate",
-                "setter" => "tool setter",
-                _ => "off",
-            };
-            egui::ComboBox::from_id_salt("cam-probe").selected_text(label(&c.probe.mode)).show_ui(ui, |ui| {
+            num(ui, "Rapid X/Y", &mut c.rapid_rate, " mm/min", 100.0..=100000.0, 50.0);
+            row(ui, "Rapid Z", |ui| {
+                ui.add(limit_value(&mut c.machine.rapid_z, " mm/min")).on_hover_text("Z rapid rate for cycle times; not set: same as Rapid X/Y");
+            });
+            num(ui, "Spin-up wait", &mut c.machine.spin_up, " s", 0.0..=60.0, 0.5);
+            row(ui, "Max chamfer cut", |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut c.machine.max_chamfer_cut)
+                        .range(0.0..=20.0)
+                        .speed(0.01)
+                        .max_decimals(2)
+                        .custom_formatter(|x, _| if x == 0.0 { "no check".into() } else { format!("{} mm", cam::fmt_mm(x)) }),
+                )
+                .on_hover_text("The widest chamfer a chamfer mill, V-bit or spot drill may take in one pass; the simulation flags a pass that takes more. 0: no check");
+            });
+            coolant_combo(ui, "cam-setup-coolant", &mut c.coolant, "auto (flood on metal)");
+            ui.checkbox(&mut c.machine.tool_changer, "Automatic tool changer").on_hover_text("Without one the program stops (M0) with a message for you to change tools");
+            ui.checkbox(&mut c.arcs, "Arcs in the G-code (G2/G3)")
+                .on_hover_text("Write arcs where the toolpath runs along circles: shorter files and smoother motion than many short lines");
+            row(ui, "Tool probing", |ui| {
+                let label = |m: &str| match m {
+                    "plate" => "touch plate",
+                    "setter" => "tool setter",
+                    _ => "off",
+                };
+                egui::ComboBox::from_id_salt("cam-probe").selected_text(label(&c.probe.mode)).show_ui(ui, |ui| {
                 ui.selectable_value(&mut c.probe.mode, "off".to_string(), "off");
                 ui.selectable_value(&mut c.probe.mode, "plate".to_string(), "touch plate")
                     .on_hover_text("After each tool is loaded, probe down onto a touch plate on the work and set the work Z zero from it");
@@ -1205,51 +1303,58 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
                     "After each tool is loaded, measure it on a fixed tool setter and set its length offset against the first tool (set the work Z zero with the first tool). Needs LinuxCNC, Mach3 or Fanuc",
                 );
             });
-        });
-        match c.probe.mode.as_str() {
-            "plate" => {
-                row(ui, "Plate at X/Y/Z", |ui| {
-                    for v in c.probe.plate_at.iter_mut() {
-                        ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2)).on_hover_text("Where the plate lies, in work coordinates; Z is the surface under it (0 = stock top with the default work zero)");
-                    }
-                });
-                num(ui, "Plate thickness", &mut c.probe.plate_thickness, " mm", 0.0..=100.0, 0.05);
-            }
-            "setter" => {
-                if c.post == "grbl" {
-                    ui.label(RichText::new("GRBL can't keep a setter measurement: choose another controller or a touch plate.").color(theme::muted()).size(12.0));
+            });
+            match c.probe.mode.as_str() {
+                "plate" => {
+                    row(ui, "Plate at X/Y/Z", |ui| {
+                        for v in c.probe.plate_at.iter_mut() {
+                            ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2))
+                                .on_hover_text("Where the plate lies, in work coordinates; Z is the surface under it (0 = stock top with the default work zero)");
+                        }
+                    });
+                    num(ui, "Plate thickness", &mut c.probe.plate_thickness, " mm", 0.0..=100.0, 0.05);
                 }
-                row(ui, "Setter X/Y/Z", |ui| {
-                    for v in c.probe.setter.iter_mut() {
-                        ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2)).on_hover_text("Machine coordinates (G53) above the setter; Z is where probing starts");
+                "setter" => {
+                    if c.post == "grbl" {
+                        ui.label(RichText::new("GRBL can't keep a setter measurement: choose another controller or a touch plate.").color(theme::muted()).size(12.0));
                     }
-                });
+                    row(ui, "Setter X/Y/Z", |ui| {
+                        for v in c.probe.setter.iter_mut() {
+                            ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2)).on_hover_text("Machine coordinates (G53) above the setter; Z is where probing starts");
+                        }
+                    });
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        if c.probe.mode != "off" {
-            num(ui, "Probe travel", &mut c.probe.travel, " mm", 1.0..=1000.0, 1.0);
-            num(ui, "Probe feed", &mut c.probe.fast, " mm/min", 1.0..=5000.0, 5.0);
-            num(ui, "Second touch", &mut c.probe.slow, " mm/min", 1.0..=1000.0, 1.0);
-        }
-        ui.collapsing("Custom G-code", |ui| {
-            ui.label(RichText::new("Placeholders: {tool} {name} {desc} {diameter} {rpm} {program} {setup}").color(theme::muted()).size(11.5));
-            for (label, text, hint) in [
-                ("Start", &mut c.post_text.header, "after the units and work offset"),
-                ("Tool change", &mut c.post_text.tool_change, "replaces the standard tool change, e.g. M0 / T{tool} M6"),
-                ("End", &mut c.post_text.footer, "before M30, e.g. park the spindle"),
-            ] {
-                ui.label(label);
-                ui.add(egui::TextEdit::multiline(text).code_editor().desired_rows(2).desired_width(f32::INFINITY).hint_text(hint));
+            if c.probe.mode != "off" {
+                num(ui, "Probe travel", &mut c.probe.travel, " mm", 1.0..=1000.0, 1.0);
+                num(ui, "Probe feed", &mut c.probe.fast, " mm/min", 1.0..=5000.0, 5.0);
+                num(ui, "Second touch", &mut c.probe.slow, " mm/min", 1.0..=1000.0, 1.0);
             }
-        });
-        // hand edits make it a custom machine
-        if (c.machine.clone(), c.max_rpm, c.rapid_rate) != before {
-            c.machine.name.clear();
-        }
-        if ui.button("Save as my machine").on_hover_text("New setups start from these machine settings (controller, spindle, machine, coolant, probing, custom G-code) when the document has no setup to copy them from").clicked() {
-            save_machine = Some(cam::MachineSettings::of(c));
-        }
+            ui.collapsing("Custom G-code", |ui| {
+                ui.label(RichText::new("Placeholders: {tool} {name} {desc} {diameter} {rpm} {program} {setup}").color(theme::muted()).size(11.5));
+                for (label, text, hint) in [
+                    ("Start", &mut c.post_text.header, "after the units and work offset"),
+                    ("Tool change", &mut c.post_text.tool_change, "replaces the standard tool change, e.g. M0 / T{tool} M6"),
+                    ("End", &mut c.post_text.footer, "before M30, e.g. park the spindle"),
+                ] {
+                    ui.label(label);
+                    ui.add(egui::TextEdit::multiline(text).code_editor().desired_rows(2).desired_width(f32::INFINITY).hint_text(hint));
+                }
+            });
+            // hand edits make it a custom machine
+            if (c.machine.clone(), c.max_rpm, c.rapid_rate) != before {
+                c.machine.name.clear();
+            }
+            if ui
+                .button("Save as my machine")
+                .on_hover_text(
+                    "New setups start from these machine settings (controller, spindle, machine, coolant, probing, custom G-code) when the document has no setup to copy them from",
+                )
+                .clicked()
+            {
+                save_machine = Some(cam::MachineSettings::of(c));
+            }
         }
     }
     match machine_act {
@@ -1324,7 +1429,17 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
             _ => "left",
         };
         let name = side_name(&c.name, &app.ws.cams);
-        let next = Cam { name, follows: c.name.clone(), orient: flip.into(), tilt: [0.0; 2], ops: vec![], stock: cam::Stock { carried: None, ..c.stock.clone() }, soft_jaws: None, jaws_of: String::new(), ..c };
+        let next = Cam {
+            name,
+            follows: c.name.clone(),
+            orient: flip.into(),
+            tilt: [0.0; 2],
+            ops: vec![],
+            stock: cam::Stock { carried: None, ..c.stock.clone() },
+            soft_jaws: None,
+            jaws_of: String::new(),
+            ..c
+        };
         app.ws.cams.push(next);
         let t = Tab::Cam(app.ws.cams.len() - 1);
         app.switch_tab(t);
@@ -1469,7 +1584,13 @@ fn ops_ui(app: &mut App, ui: &mut Ui) {
         c.ops.iter().map(|o| (o.id, o.kind, o.name.clone(), o.suppressed, c.tool(o.tool).map(|t| format!("T{}", t.number)).unwrap_or("no tool".into()))).collect();
     let open = !app.cam.folded.contains("ops");
     let total = cam(app).map(|c| cam_paths::cycle_time(c, &app.cam.paths)).unwrap_or_default();
-    let note = if app.cam.computing { "updating…".to_string() } else if app.cam.paths.is_empty() { ops.len().to_string() } else { fmt_time(total) };
+    let note = if app.cam.computing {
+        "updating…".to_string()
+    } else if app.cam.paths.is_empty() {
+        ops.len().to_string()
+    } else {
+        fmt_time(total)
+    };
     let (r, _, slot) = tree_row(ui, 1, Some(open), "features", "Operations", &note, false, false, 24.0, false);
     if r.on_hover_text(if app.cam.paths.is_empty() { String::new() } else { format!("Cycle time {}", fmt_time(total)) }).clicked() {
         fold(app, "ops");
@@ -1562,7 +1683,11 @@ fn templates_ui(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new("SAVE THESE OPERATIONS").color(theme::muted()).size(11.0).strong());
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut app.cam.tpl_name).hint_text("Template name").desired_width(150.0));
-            if ui.add_enabled(has_ops && !app.cam.tpl_name.trim().is_empty(), egui::Button::new("Save")).on_hover_text("The operations that aren't suppressed and their tools; heights and picked holes, points, edges and sketches are left out").clicked() {
+            if ui
+                .add_enabled(has_ops && !app.cam.tpl_name.trim().is_empty(), egui::Button::new("Save"))
+                .on_hover_text("The operations that aren't suppressed and their tools; heights and picked holes, points, edges and sketches are left out")
+                .clicked()
+            {
                 save = true;
                 ui.close();
             }
@@ -1664,8 +1789,9 @@ fn op_params(app: &mut App, ui: &mut Ui, id: u64) {
     });
     row(ui, "Tool", |ui| tool_combo(ui, &snapshot, o.kind, &mut o.tool));
     row(ui, "Pause before", |ui| {
-        ui.add(egui::TextEdit::singleline(&mut o.pause).hint_text("no stop").desired_width(220.0))
-            .on_hover_text("Stop before this operation with this message for the operator (spindle and coolant off, M0), e.g. to blow chips out before a finish or before probing bores");
+        ui.add(egui::TextEdit::singleline(&mut o.pause).hint_text("no stop").desired_width(220.0)).on_hover_text(
+            "Stop before this operation with this message for the operator (spindle and coolant off, M0), e.g. to blow chips out before a finish or before probing bores",
+        );
     });
     if snapshot.tools.iter().all(|t| !o.kind.accepts(t.kind)) {
         ui.label(RichText::new("No suitable tool yet: add one from the library.").color(theme::error_soft()).size(12.0));
@@ -1918,7 +2044,11 @@ fn op_params(app: &mut App, ui: &mut Ui, id: u64) {
                 }
             });
             let picking = app.cam.pick_edges == Some(id);
-            if ui.selectable_label(picking, if picking { "Click edges in the view… (done)" } else { "Pick edges" }).on_hover_text("Click near edges in the view to chamfer only those").clicked() {
+            if ui
+                .selectable_label(picking, if picking { "Click edges in the view… (done)" } else { "Pick edges" })
+                .on_hover_text("Click near edges in the view to chamfer only those")
+                .clicked()
+            {
                 app.cam.pick_edges = if picking { None } else { Some(id) };
             }
             row(ui, "Direction", |ui| {
@@ -2109,7 +2239,11 @@ fn probe_params(ui: &mut Ui, o: &mut Operation, plan: Option<&crate::cam_probe::
     if let Some(plan) = plan {
         ui.label(RichText::new(format!("Finds {} and sets {} there (G54)", plan.what, plan.sets_text(origin))).size(12.0));
     }
-    ui.label(RichText::new("Feeds: the probe's feed (search) and plunge feed (second touch). Jog the probe near the work zero first: the touches start from where it is now.").color(theme::muted()).size(11.0));
+    ui.label(
+        RichText::new("Feeds: the probe's feed (search) and plunge feed (second touch). Jog the probe near the work zero first: the touches start from where it is now.")
+            .color(theme::muted())
+            .size(11.0),
+    );
 }
 
 fn rest_row(ui: &mut Ui, rest: &mut bool) {
@@ -2232,7 +2366,9 @@ fn tool_params(app: &mut App, ui: &mut Ui, id: u64) {
     });
     num(ui, "Spindle", &mut t.rpm, " rpm", 10.0..=100000.0, 50.0);
     if max_rpm > 0.0 && t.rpm > max_rpm {
-        ui.label(RichText::new(format!("Runs at the spindle's {} rpm, feeds scaled to {}%", max_rpm.round(), (max_rpm / t.rpm * 100.0).round())).color(theme::error_soft()).size(12.0));
+        ui.label(
+            RichText::new(format!("Runs at the spindle's {} rpm, feeds scaled to {}%", max_rpm.round(), (max_rpm / t.rpm * 100.0).round())).color(theme::error_soft()).size(12.0),
+        );
     } else if min_rpm > 0.0 && t.rpm < min_rpm {
         ui.label(RichText::new(format!("Below the spindle's {} rpm minimum: little torque", min_rpm.round())).color(theme::error_soft()).size(12.0));
     }
@@ -2283,67 +2419,75 @@ fn library_window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut add: Vec<Tool> = vec![];
     let mut imported = None;
-    egui::Window::new("Tool library").open(&mut open).default_size([420.0, 480.0]).default_pos(ctx.content_rect().center() - egui::vec2(210.0, 240.0)).constrain(true).collapsible(false).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.cam.lib_search).hint_text("Search, e.g. 6 flat or M5").desired_width(170.0));
-            egui::ComboBox::from_id_salt("lib-kind").selected_text(app.cam.lib_kind.map(|k| k.label()).unwrap_or("All types")).show_ui(ui, |ui| {
-                ui.selectable_value(&mut app.cam.lib_kind, None, "All types");
-                for k in ToolKind::ALL {
-                    ui.selectable_value(&mut app.cam.lib_kind, Some(k), k.label());
+    egui::Window::new("Tool library")
+        .open(&mut open)
+        .default_size([420.0, 480.0])
+        .default_pos(ctx.content_rect().center() - egui::vec2(210.0, 240.0))
+        .constrain(true)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut app.cam.lib_search).hint_text("Search, e.g. 6 flat or M5").desired_width(170.0));
+                egui::ComboBox::from_id_salt("lib-kind").selected_text(app.cam.lib_kind.map(|k| k.label()).unwrap_or("All types")).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut app.cam.lib_kind, None, "All types");
+                    for k in ToolKind::ALL {
+                        ui.selectable_value(&mut app.cam.lib_kind, Some(k), k.label());
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Import library…").on_hover_text("Add the tools of a Fusion 360 tool library (.json or .tools) or another tools.json to My tools").clicked() {
+                    if let Some(p) = app.open_file_dialog("Tool library", &["json", "tools"]) {
+                        imported = Some(crate::cam_tool_import::import_file(&p));
+                    }
+                }
+            });
+            ui.separator();
+            let setup = cam(app).cloned();
+            let mine = cam::load_library();
+            let mut all: Vec<(bool, Tool)> = mine.into_iter().map(|t| (true, t)).collect();
+            all.extend(cam::presets().into_iter().map(|t| (false, t)));
+            let q = app.cam.lib_search.to_lowercase();
+            let words: Vec<&str> = q.split_whitespace().collect();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut last_kind = None;
+                for (own, t) in all.iter().filter(|(_, t)| app.cam.lib_kind.map(|k| k == t.kind).unwrap_or(true)) {
+                    let hay = format!("{} {} {} ø{}", t.name.to_lowercase(), t.kind.label().to_lowercase(), t.describe().to_lowercase(), cam::fmt_mm(t.diameter));
+                    if !words.iter().all(|w| hay.contains(w)) {
+                        continue;
+                    }
+                    if last_kind != Some((*own, t.kind)) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(if *own { format!("My tools · {}", t.kind.label()) } else { t.kind.label().to_string() }).color(theme::muted()).size(11.5).strong());
+                        last_kind = Some((*own, t.kind));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Add").clicked() {
+                            add.push(t.clone());
+                        }
+                        ui.label(RichText::new(&t.name).size(12.5));
+                        // the speed and feed it gets in this setup: suggested for its stock and spindle, capped at the top speed
+                        let (rpm, feed, low) = match &setup {
+                            Some(c) => {
+                                let mut a = t.clone();
+                                if a.rpm <= 0.0 || !*own {
+                                    cam::suggest(&mut a, &c.stock.material, c.max_rpm, c.min_rpm);
+                                }
+                                let rpm = c.spindle_rpm(&a);
+                                (rpm, a.feed * rpm / a.rpm.max(1.0), c.min_rpm > 0.0 && rpm < c.min_rpm)
+                            }
+                            None => (t.rpm, t.feed, false),
+                        };
+                        let r = ui.label(
+                            RichText::new(format!("{} rpm · {} mm/min", rpm.round(), feed.round())).color(if low { theme::error_soft() } else { theme::muted() }).size(11.5),
+                        );
+                        if low {
+                            r.on_hover_text("Below the spindle's minimum speed");
+                        }
+                    });
                 }
             });
         });
-        ui.horizontal(|ui| {
-            if ui.button("Import library…").on_hover_text("Add the tools of a Fusion 360 tool library (.json or .tools) or another tools.json to My tools").clicked() {
-                if let Some(p) = app.open_file_dialog("Tool library", &["json", "tools"]) {
-                    imported = Some(crate::cam_tool_import::import_file(&p));
-                }
-            }
-        });
-        ui.separator();
-        let setup = cam(app).cloned();
-        let mine = cam::load_library();
-        let mut all: Vec<(bool, Tool)> = mine.into_iter().map(|t| (true, t)).collect();
-        all.extend(cam::presets().into_iter().map(|t| (false, t)));
-        let q = app.cam.lib_search.to_lowercase();
-        let words: Vec<&str> = q.split_whitespace().collect();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut last_kind = None;
-            for (own, t) in all.iter().filter(|(_, t)| app.cam.lib_kind.map(|k| k == t.kind).unwrap_or(true)) {
-                let hay = format!("{} {} {} ø{}", t.name.to_lowercase(), t.kind.label().to_lowercase(), t.describe().to_lowercase(), cam::fmt_mm(t.diameter));
-                if !words.iter().all(|w| hay.contains(w)) {
-                    continue;
-                }
-                if last_kind != Some((*own, t.kind)) {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(if *own { format!("My tools · {}", t.kind.label()) } else { t.kind.label().to_string() }).color(theme::muted()).size(11.5).strong());
-                    last_kind = Some((*own, t.kind));
-                }
-                ui.horizontal(|ui| {
-                    if ui.small_button("Add").clicked() {
-                        add.push(t.clone());
-                    }
-                    ui.label(RichText::new(&t.name).size(12.5));
-                    // the speed and feed it gets in this setup: suggested for its stock and spindle, capped at the top speed
-                    let (rpm, feed, low) = match &setup {
-                        Some(c) => {
-                            let mut a = t.clone();
-                            if a.rpm <= 0.0 || !*own {
-                                cam::suggest(&mut a, &c.stock.material, c.max_rpm, c.min_rpm);
-                            }
-                            let rpm = c.spindle_rpm(&a);
-                            (rpm, a.feed * rpm / a.rpm.max(1.0), c.min_rpm > 0.0 && rpm < c.min_rpm)
-                        }
-                        None => (t.rpm, t.feed, false),
-                    };
-                    let r = ui.label(RichText::new(format!("{} rpm · {} mm/min", rpm.round(), feed.round())).color(if low { theme::error_soft() } else { theme::muted() }).size(11.5));
-                    if low {
-                        r.on_hover_text("Below the spindle's minimum speed");
-                    }
-                });
-            }
-        });
-    });
     if !open {
         app.cam.library_open = false;
     }
@@ -2602,8 +2746,13 @@ fn sim_ui(app: &mut App, ui: &mut Ui) {
         egui::ScrollArea::vertical().max_height(160.0).id_salt("sim-events").show(ui, |ui| {
             for e in &events {
                 let op = names.iter().find(|n| n.0 == e.op).map(|n| n.1.as_str()).unwrap_or("?");
-                let r =
-                    ui.add(egui::Button::new(RichText::new(format!("{op}: {} ({} mm)", if e.what.is_empty() { e.kind.label() } else { &e.what }, cam::fmt_mm((e.depth * 100.0).round() / 100.0))).size(12.0)).frame(false));
+                let r = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!("{op}: {} ({} mm)", if e.what.is_empty() { e.kind.label() } else { &e.what }, cam::fmt_mm((e.depth * 100.0).round() / 100.0)))
+                            .size(12.0),
+                    )
+                    .frame(false),
+                );
                 if r.on_hover_text("Show where").clicked() {
                     app.cam.sim_target = e.step + 1;
                     app.cam.playing = false;
@@ -2670,6 +2819,9 @@ fn rgba(c: Color32, a: f32) -> [f32; 4] {
 }
 
 fn build_scene(app: &App) -> SceneData {
+    if crate::cam_hd_ui::shown(app) {
+        return crate::cam_hd_ui::scene(app);
+    }
     let mut s = SceneData::default();
     let Some(c) = cam(app) else { return s };
     let sim_on = app.cam.sim_on && app.cam.sim.is_some();
@@ -2875,6 +3027,7 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
     }
     refresh(app, &ctx);
     step_sim(app, &ctx);
+    crate::cam_hd_ui::step(app, &ctx);
     library_window(app, &ctx);
     crate::cam_machine_ui::window(app, &ctx);
     let rect = ui.available_rect_before_wrap();
@@ -2886,7 +3039,10 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
     app.camera.size = Vec2::new(rect.width().max(1.0), rect.height().max(1.0));
     crate::viewport::paint_background(ui.painter(), rect, app.realistic);
     let before = (app.camera.target, app.camera.back, app.camera.up, app.camera.half_height);
-    crate::viewport::navigate(app, ui, &resp, true);
+    crate::viewport::navigate(app, ui, &resp, !(app.cam.hd.on && app.cam.hd.boxing));
+    if app.cam.hd.on {
+        crate::cam_hd_ui::interact(app, ui, &resp, rect);
+    }
     if before != (app.camera.target, app.camera.back, app.camera.up, app.camera.half_height) {
         app.cam.scene_dirty = true;
     }
@@ -2995,7 +3151,8 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 let total = app.cam.sim.as_ref().map(|s| s.total()).unwrap_or(0);
                 let icon = if app.cam.playing { "pause" } else { "camSim" };
-                if ui.add(egui::Button::image(icons::image(icon, 16.0).tint(theme::text()))).on_hover_text(if app.cam.playing { "Pause" } else { "Play the simulation" }).clicked() {
+                if ui.add(egui::Button::image(icons::image(icon, 16.0).tint(theme::text()))).on_hover_text(if app.cam.playing { "Pause" } else { "Play the simulation" }).clicked()
+                {
                     app.cam.playing = !app.cam.playing;
                     if app.cam.playing && app.cam.sim.as_ref().map(|s| s.done >= s.total()).unwrap_or(false) {
                         app.cam.sim_target = 0;
@@ -3028,6 +3185,8 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
         });
     }
     sim_card(app, ui, rect);
+    crate::cam_hd_ui::overlay(app, &painter);
+    crate::cam_hd_ui::card(app, ui, rect);
     let _ = resp;
 }
 

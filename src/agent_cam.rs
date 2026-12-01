@@ -11,7 +11,7 @@ use crate::cam_stock::StockMap;
 use crate::drawing_ui::DocCtx;
 
 #[path = "agent_cam_hd.rs"]
-mod hd;
+pub(crate) mod hd;
 
 /// Overlay JSON fields onto a serde value of `T`.
 fn overlay<T: serde::Serialize + serde::de::DeserializeOwned>(base: &T, fields: &Map<String, Value>, skip: &[&str]) -> R<T> {
