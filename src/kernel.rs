@@ -1845,7 +1845,8 @@ thread_local! {
     /// The documents rebuilt last on this thread (a few, for the editor's Part Studios), most recent last.
     /// Per thread: the saved shapes are shared with the models built from them, and meshing writes to them.
     static RESUME: std::cell::RefCell<Vec<Resume>> = const { std::cell::RefCell::new(Vec::new()) };
-    static MESHES: std::cell::RefCell<Option<Meshes>> = const { std::cell::RefCell::new(None) };
+    /// The meshes of those documents' last rebuilds, most recent last (see `take_meshes`).
+    static MESHES: std::cell::RefCell<Vec<Meshes>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 const RESUME_DOCS: usize = 4;
 
@@ -1909,6 +1910,8 @@ struct KeptMesh {
     mesh: BodyMesh,
     valid: bool,
     names: Option<(Vec<Option<crate::doc::FaceName>>, usize)>,
+    /// What `check_body` found (it reads only the shape, the mesh and `valid`).
+    issues: Vec<Issue>,
 }
 
 /// The last rebuild's meshes, with its feature hashes and how many faces had names after each feature
@@ -1918,6 +1921,29 @@ struct Meshes {
     hashes: Vec<u64>,
     named_after: Vec<usize>,
     kept: Vec<KeptMesh>,
+}
+
+/// The kept meshes of the earlier rebuild that has the most features in common with `hashes`: the same
+/// document's, when it is among the last few. (With only the last rebuild's kept, going back to a Part Studio
+/// after working in another one meshed and checked every body of it again.)
+fn take_meshes(hashes: &[u64]) -> Meshes {
+    MESHES.with_borrow_mut(|all| {
+        let same = |m: &Meshes| m.hashes.iter().zip(hashes).take_while(|(a, b)| a == b).count();
+        match all.iter().enumerate().map(|(k, m)| (k, same(m))).filter(|x| x.1 > 0).max_by_key(|x| x.1) {
+            Some((k, _)) => all.remove(k),
+            None => Meshes::default(),
+        }
+    })
+}
+
+fn keep_meshes(m: Meshes) {
+    MESHES.with_borrow_mut(|all| {
+        all.push(m);
+        let n = all.len();
+        if n > RESUME_DOCS {
+            all.drain(..n - RESUME_DOCS);
+        }
+    });
 }
 
 /// Rebuild the document up to its rollback bar. `skip` lists features to treat
@@ -1997,7 +2023,7 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     }
     out.refs = m.updates.take();
     // bodies that are the same shapes as in the last rebuild (a resumed rebuild keeps them) keep their meshes
-    let last = if resume { MESHES.with_borrow_mut(|k| k.take()).unwrap_or_default() } else { Meshes::default() };
+    let last = if resume { take_meshes(&hashes) } else { Meshes::default() };
     // the faces named the same in both rebuilds: those of the features they have in common
     let common = last.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count().min(last.named_after.len()).min(named_after.len());
     let same_names = common.checked_sub(1).map(|j| last.named_after[j]).unwrap_or(0);
@@ -2005,8 +2031,12 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     let mut keep = vec![];
     for (i, b) in m.bodies.iter().enumerate() {
         let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
+        let mut checked = None;
         let (mesh, valid, names) = match old {
-            Some(k) => (Ok(k.mesh), k.valid, k.names),
+            Some(k) => {
+                checked = Some(k.issues);
+                (Ok(k.mesh), k.valid, k.names)
+            }
             None => {
                 let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
                 let mesh = mesh_body(&b.shape);
@@ -2022,7 +2052,12 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             mesh.surface = solids_of(&b.shape).is_empty();
             mesh.id = b.id;
             mesh.from_file = m.file_props.get(&b.id).cloned();
-            out.issues.extend(check_body(&b.shape, &mesh, valid));
+            // a kept body was checked when it was meshed; its issues carry the id it has now
+            let issues: Vec<Issue> = match checked {
+                Some(found) => found.into_iter().map(|i| Issue { body: b.id, ..i }).collect(),
+                None => check_body(&b.shape, &mesh, valid),
+            };
+            out.issues.extend(issues.iter().cloned());
             mesh.name = if mesh.surface { format!("Surface {}", i + 1) } else { format!("Part {}", i + 1) };
             // face names, for what refers to the part from outside the Part Studio (mate connectors); faces are
             // only ever added to the names, so a face named before keeps its name and only the unnamed ones
@@ -2043,13 +2078,13 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
                 names_now = Some((names, m.named_count()));
             }
             if resume {
-                keep.push(KeptMesh { shape: dup(&b.shape), mesh: mesh.clone(), valid, names: names_now });
+                keep.push(KeptMesh { shape: dup(&b.shape), mesh: mesh.clone(), valid, names: names_now, issues });
             }
             out.bodies.push(mesh);
         }
     }
     if resume {
-        MESHES.set(Some(Meshes { hashes, named_after, kept: keep }));
+        keep_meshes(Meshes { hashes, named_after, kept: keep });
     }
     out.flats = std::mem::take(&mut m.flats);
     for (fid, s) in &m.curves {
@@ -3142,7 +3177,7 @@ mod feature_tests {
     /// Forget what earlier rebuilds on this thread left to carry on from (a rebuild from scratch).
     fn forget_resume() {
         RESUME.with_borrow_mut(|r| r.clear());
-        MESHES.set(None);
+        MESHES.with_borrow_mut(|m| m.clear());
     }
 
     /// A rebuild that carries on from the last one (features added one at a time, then an early one edited,
@@ -3196,6 +3231,34 @@ mod feature_tests {
         same(&doc, "rolled back");
         doc.rollback = None;
         same(&doc, "rolled forward");
+        forget_resume();
+    }
+
+    /// Going back to a document after rebuilding another one gives what a rebuild from scratch gives (each
+    /// keeps its own meshes and body checks), and a body moved to a new id reports its issues under it.
+    #[test]
+    fn rebuilds_of_two_documents_in_turn() {
+        forget_resume();
+        let mut a = Document::default();
+        let s1 = rect_sketch(&mut a, 40.0, 20.0);
+        extrude(&mut a, s1, [5.0, 5.0], "10", EndType::Blind, BoolOp::New);
+        let mut b = Document::default();
+        let s2 = rect_sketch(&mut b, 10.0, 10.0);
+        extrude(&mut b, s2, [5.0, 5.0], "25", EndType::Blind, BoolOp::New);
+        let first = rebuild(&a, &[], |_| {});
+        rebuild(&b, &[], |_| {});
+        let again = rebuild(&a, &[], |_| {});
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
+        let s3 = rect_sketch(&mut b, 5.0, 5.0);
+        extrude(&mut b, s3, [2.0, 2.0], "3", EndType::Blind, BoolOp::New);
+        let grown = rebuild(&b, &[], |_| {});
+        rebuild(&a, &[], |_| {});
+        let back = rebuild(&b, &[], |_| {});
+        forget_resume();
+        let fresh = rebuild(&b, &[], |_| {});
+        ok(&fresh);
+        assert_eq!(serde_json::to_value(&grown).unwrap(), serde_json::to_value(&fresh).unwrap());
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&fresh).unwrap());
         forget_resume();
     }
 
@@ -4583,13 +4646,13 @@ mod derived_tests {
         assert_eq!(feature_hashes(&b3, &[]), added, "names don't change what is built");
         // the rebuilds themselves agree with one from scratch
         RESUME.with_borrow_mut(|r| r.clear());
-        MESHES.set(None);
+        MESHES.with_borrow_mut(|m| m.clear());
         *STUDIOS.lock().unwrap() = vec![a.clone(), b.clone()];
         rebuild(&b, &[], |_| {});
         *STUDIOS.lock().unwrap() = vec![a.clone(), b2.clone()];
         let resumed = rebuild(&b2, &[], |_| {});
         RESUME.with_borrow_mut(|r| r.clear());
-        MESHES.set(None);
+        MESHES.with_borrow_mut(|m| m.clear());
         let fresh = rebuild(&b2, &[], |_| {});
         assert_eq!(resumed.bodies.len(), 3);
         assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap());
@@ -4600,7 +4663,7 @@ mod derived_tests {
         let r = rebuild(&b2, &[], |_| {});
         assert!(r.bodies.iter().all(|x| (x.volume - 1200.0).abs() < 1e-6), "the derived parts follow");
         RESUME.with_borrow_mut(|r| r.clear());
-        MESHES.set(None);
+        MESHES.with_borrow_mut(|m| m.clear());
     }
 
     #[test]

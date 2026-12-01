@@ -57,6 +57,9 @@ pub struct Session {
     pub base_dir: Option<std::path::PathBuf>,
     /// Rebuilds so far, to tell whether a failed call needs one to undo it.
     rebuilds: u64,
+    /// The sketches `rebuild` solved, by Part Studio and feature, with a hash of the sketch as solved and of
+    /// the variables it was solved with.
+    solved: HashMap<(usize, FeatId), u64>,
     /// Set while a long computation (a simulation solve) should give up: the chat's Stop button.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// A tool panicked part way; the caller should not trust what it changed outside the active
@@ -106,6 +109,7 @@ impl Session {
             proj: HashMap::new(),
             base_dir: None,
             rebuilds: 0,
+            solved: HashMap::new(),
             cancel: None,
             crashed: false,
             cam_cache: HashMap::new(),
@@ -132,12 +136,31 @@ impl Session {
 
     fn rebuild(&mut self) -> R<()> {
         self.rebuilds += 1;
-        // solve every sketch first, as the editor does
+        // solve every sketch first, as the editor does; one that solved and is as it was then, with the same
+        // variables, is left alone (a script's toolpath sketches have thousands of points, and solving them all
+        // again was most of every step)
         let (vars, _) = self.doc.var_values();
         let units = self.doc.units;
+        let env_text = format!("{units:?} {}", serde_json::to_string(&(&self.doc.variables, &self.doc.configs, &self.doc.active_config)).unwrap_or_default());
+        let stamp = |sketch: &Sketch| {
+            use std::hash::Hasher;
+            let mut h = crate::cam_sim_cache::Fnv::default();
+            h.write(env_text.as_bytes());
+            h.write(serde_json::to_string(sketch).unwrap_or_default().as_bytes());
+            h.finish()
+        };
+        let cur = self.cur;
         for f in &mut self.doc.features {
             if let Op::Sketch { sketch, .. } = &mut f.op {
-                sketch.solve(&crate::expr::Env { vars: &vars, units }, &[]);
+                if self.solved.get(&(cur, f.id)) == Some(&stamp(sketch)) {
+                    continue;
+                }
+                let st = sketch.solve(&crate::expr::Env { vars: &vars, units }, &[]);
+                if st.ok && st.error.is_none() {
+                    self.solved.insert((cur, f.id), stamp(sketch));
+                } else {
+                    self.solved.remove(&(cur, f.id));
+                }
             }
         }
         self.sync();
