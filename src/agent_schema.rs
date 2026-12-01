@@ -583,7 +583,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         }
         ("cam_op", "points") => arr(xy("[x, y]"), "explicit hole positions, work coordinates"),
         ("cam_op", "edges") => arr(xyz("[x, y, z]"), "deburr: points on the edges to do"),
-        ("simulate_cam", "detail") => obj(
+        ("simulate_cam" | "export_cam_simulation", "detail") => obj(
             json!({
                 "box": json!({"type": "object", "description": "the region to look at closely, in this setup's work coordinates (default the whole stock)", "properties": {"min": xyz("corner"), "max": xyz("opposite corner")}, "required": ["min", "max"], "additionalProperties": false}),
                 "cell": json!({"type": "number", "minimum": 0.001, "description": "grid spacing in mm (default chosen for about 3 million triangles over the box: ~0.15 mm for a whole 80 mm part, ~0.01 mm for a 5 mm box)"}),
@@ -593,7 +593,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
                 "range": json!({"type": "number", "minimum": 0.0001, "description": "deviation picture: mm at full blue / red (default 0.05)"}),
             }),
             &[],
-            "high-detail simulation instead of the stock simulation: what this setup and the ones it follows leave, each move swept exactly, compared with the design part",
+            "high-detail simulation instead of the stock simulation (export_cam_simulation: as a page; colour is the one it opens with there too): what this setup and the ones it follows leave, each move swept exactly, compared with the design part",
         ),
         ("simulate_cam", "resolution") => json!({"type": "integer", "minimum": 50, "maximum": 2000, "description": "cells along the longer stock side (default 500)"}),
         ("simulate_cam" | "render_cam" | "render_simulation" | "solve_simulation", "width") => width(900),

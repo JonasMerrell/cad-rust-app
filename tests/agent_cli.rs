@@ -302,7 +302,8 @@ fn detail_simulation_measures_what_is_left() {
             {"tool": "cam_op", "args": {"cam": 0, "kind": "contour", "tool": 1}},
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {}, "path": "hd.png"}},
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"box": {"min": [0, 0, -12], "max": [6, 6, 0]}, "colour": "operation"}}},
-            {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"cel": 0.1}}}
+            {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"cel": 0.1}}},
+            {"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"range": 0.01}, "path": "hd.html"}}
         ])
         .to_string(),
     )
@@ -325,6 +326,11 @@ fn detail_simulation_measures_what_is_left() {
     assert!(close["cell_mm"].as_f64().unwrap() < whole["cell_mm"].as_f64().unwrap() / 3.0, "{close}");
     // a misspelt key is an error
     assert!(out[8]["error"].as_str().unwrap().contains("cell"), "{}", out[8]);
+    // the page: the same result, with the surface and the summary in it
+    let page = &out[9]["result"];
+    assert!((page["most_stock_left"]["um"].as_f64().unwrap() - 250.0).abs() < 0.5, "{page}");
+    let html = std::fs::read_to_string(dir.join("hd.html")).unwrap();
+    assert!(html.contains("window.HD = ") && html.contains("\"range\":0.01") && html.contains("most_stock_left") && !html.contains("/*__DATA__*/"));
 }
 
 /// A Rhai script builds a feature tree, not baked solids: the saved document has the variables,

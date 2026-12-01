@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>__TITLE__</title>
+<style>
+/* The high-detail simulation of a setup: what the toolpaths leave, at micrometres, against the design.
+   Written by rCAD (src/agent_cam_hd.rs, export_cam_simulation detail); everything it shows is in this
+   file, three.js comes from cdn.jsdelivr.net. */
+:root { --bg: #202328; --panel: rgba(26, 28, 32, 0.92); --line: #3a3f47; --fg: #e3e7ec; --muted: #9aa4b0; --accent: #2F80ED; --red: #e05050; --blue: #4f8be6; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+#top { position: fixed; left: 0; right: 0; top: 0; z-index: 2; display: flex; gap: 6px; padding: 8px 10px; overflow-x: auto; scrollbar-width: none;
+  background: linear-gradient(var(--panel), rgba(26, 28, 32, 0.6)); }
+button { flex: none; font: inherit; color: var(--fg); background: #2a2e35; border: 1px solid var(--line); border-radius: 16px; padding: 5px 12px; cursor: pointer; }
+button.on { color: #fff; background: var(--accent); border-color: var(--accent); }
+.gap { flex: 1; }
+#bottom { position: fixed; left: 0; right: 0; bottom: 0; z-index: 2; background: var(--panel); border-top: 1px solid var(--line);
+  padding: 8px 12px max(8px, env(safe-area-inset-bottom, 0px)); display: grid; gap: 6px; }
+.row { display: flex; gap: 10px; align-items: center; }
+.row label { color: var(--muted); white-space: nowrap; }
+input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
+#bar { height: 10px; border-radius: 5px; flex: 1; }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#title { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#readout { position: fixed; left: 10px; top: 52px; z-index: 2; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; max-width: min(360px, calc(100vw - 40px)); }
+#readout b { font-size: 15px; }
+#panel { position: fixed; right: 10px; top: 52px; bottom: 110px; width: min(360px, calc(100vw - 20px)); z-index: 3; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; overflow-y: auto; padding: 10px 12px; box-sizing: border-box; }
+#panel h3 { margin: 10px 0 4px; font-size: 13px; color: var(--muted); font-weight: 600; }
+#panel h3:first-child { margin-top: 0; }
+#panel table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+#panel td { padding: 3px 4px; border-top: 1px solid var(--line); vertical-align: top; }
+#panel td.n { text-align: right; white-space: nowrap; }
+#panel tr.pick { cursor: pointer; }
+#panel tr.pick:hover td { background: #2a2e35; }
+.cut { color: var(--red); } .left { color: var(--blue); } .mut { color: var(--muted); }
+.big { display: flex; gap: 8px; }
+.big > div { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; cursor: pointer; }
+.big b { font-size: 17px; display: block; }
+#loading { position: fixed; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 14px; padding: 16px; text-align: center; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" aria-label="High-detail simulation: drag to orbit, pinch or scroll to zoom, tap to read the deviation"></canvas>
+<div id="loading">Loading the simulation…</div>
+<div id="top">
+  <button data-c="finish">Finish</button><button data-c="deviation">Deviation</button><button data-c="operation">Operation</button>
+  <span class="gap"></span><button id="fitb">Fit</button><button id="sumb">Summary</button>
+</div>
+<div id="readout" hidden></div>
+<div id="panel" hidden></div>
+<div id="bottom">
+  <div class="row" id="devRow"><span class="num" id="lo"></span><div id="bar"></div><span class="num" id="hi"></span></div>
+  <div class="row" id="rangeRow"><label for="range">Full colour at</label><input type="range" id="range" min="0" max="10" step="1"><span class="num" id="rlabel"></span></div>
+  <div class="row" id="opRow" hidden style="flex-wrap: wrap; gap: 4px 12px"></div>
+  <div id="title"></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+/*__DATA__*/
+</script>
+<script>
+(async function () {
+'use strict';
+const $ = id => document.getElementById(id);
+if (!window.THREE || !THREE.OrbitControls) { $('loading').textContent = 'Could not load three.js from cdn.jsdelivr.net. This page needs an internet connection.'; return; }
+const S = window.HD;
+let B;
+try {
+  const bin = atob(window.BLOB64), z = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) z[i] = bin.charCodeAt(i);
+  B = new Uint8Array(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+} catch (e) { $('loading').textContent = 'This browser can\'t unpack the page\'s data (' + e + '). Use a current Chrome, Firefox or Safari.'; return; }
+const f32 = r => new Float32Array(B.buffer, r[0], r[1]);
+const u32 = r => new Uint32Array(B.buffer, r[0], r[1]);
+const u16 = r => new Uint16Array(B.buffer, r[0], r[1]);
+const i8 = r => new Int8Array(B.buffer, r[0], r[1]);
+const NONE = 65535, CAP = 65534;
+const mm = v => (Math.round(v * 1000) / 1000).toString();
+const um = v => (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1));
+const at = p => `X${mm(p[0])} Y${mm(p[1])} Z${mm(p[2])}`;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+// ---------------------------------------------------------------- the surface
+const pos = f32(S.pos), N = pos.length / 3;
+const q = i8(S.nrm), nrm = new Float32Array(3 * N);
+for (let i = 0; i < 3 * N; i++) nrm[i] = q[i] / 127;
+const dev = f32(S.dev), lab = u16(S.lab);
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+const C = new Float32Array(3 * N);
+geo.setAttribute('color', new THREE.BufferAttribute(C, 3));
+geo.setIndex(new THREE.BufferAttribute(u32(S.idx), 1));
+geo.computeBoundingBox(); geo.computeBoundingSphere();
+
+const canvas = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.setClearColor(0x202328);
+const scene = new THREE.Scene();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x3a3a44, 0.45));
+const head = new THREE.DirectionalLight(0xffffff, 0.55); scene.add(head);
+// a low raking light: scallops and steps read best with light skimming across them
+const rake = new THREE.DirectionalLight(0xffffff, 0.35); rake.position.set(-1, 0.6, 0.35); scene.add(rake);
+const mat = new THREE.MeshPhongMaterial({ vertexColors: true, shininess: 60, specular: 0x333333, side: THREE.DoubleSide });
+const mesh = new THREE.Mesh(geo, mat);
+scene.add(mesh);
+const marker = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), new THREE.MeshBasicMaterial({ color: 0xffd23f, depthTest: false, transparent: true, opacity: 0.9 }));
+marker.renderOrder = 9; marker.visible = false; scene.add(marker);
+
+const camera = new THREE.PerspectiveCamera(35, 1, 0.01, 1e6);
+camera.up.set(0, 0, 1);
+const controls = new THREE.OrbitControls(camera, canvas);
+const box = geo.boundingBox, ctr = box.getCenter(new THREE.Vector3()), diag = box.getSize(new THREE.Vector3()).length() || 1;
+function look(target, dist) {
+  const dir = camera.position.clone().sub(controls.target);
+  if (dir.lengthSq() < 1e-12) dir.set(1, -1.3, 0.9);
+  dir.normalize();
+  controls.target.copy(target);
+  camera.position.copy(target).addScaledVector(dir, dist);
+  camera.near = dist / 500; camera.far = diag * 50 + dist * 10; camera.updateProjectionMatrix();
+  controls.update();
+}
+function fit() { camera.position.set(0, 0, 0); controls.target.set(0, 0, 0); look(ctr, diag * 1.6); }
+function mark(p, size) {
+  marker.position.set(p[0], p[1], p[2]);
+  marker.scale.setScalar(size);
+  marker.visible = true;
+  render();
+}
+
+// ---------------------------------------------------------------- colours
+const RANGES = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+let colour = S.colour || 'deviation', range = S.range;
+let ri = RANGES.findIndex(r => r >= range - 1e-9); if (ri < 0) ri = RANGES.length - 1;
+$('range').max = RANGES.length - 1; $('range').value = ri; range = RANGES[ri];
+const WHITE = [235, 235, 230], BLUE = [40, 110, 230], RED = [225, 40, 40], CAPC = [0x8a, 0x90, 0x98], FAR = [0xb8, 0xb0, 0xa0], METAL = [0xc9, 0xcd, 0xd3];
+function devRgb(x) {
+  x = Math.max(-1, Math.min(1, x));
+  const to = x >= 0 ? BLUE : RED, t = Math.abs(x);
+  return [0, 1, 2].map(k => WHITE[k] + (to[k] - WHITE[k]) * t);
+}
+$('bar').style.background = 'linear-gradient(90deg, rgb(225,40,40), rgb(235,235,230) 50%, rgb(40,110,230))';
+function paint() {
+  // three.js r147 writes colours as given (no output encoding), so they stay sRGB
+  const lin = v => v / 255;
+  const put = (i, c) => { C[3 * i] = lin(c[0]); C[3 * i + 1] = lin(c[1]); C[3 * i + 2] = lin(c[2]); };
+  for (let i = 0; i < N; i++) {
+    const l = lab[i];
+    if (l === CAP) { put(i, CAPC); continue; }
+    if (colour === 'finish') put(i, METAL);
+    else if (colour === 'operation') put(i, l === NONE ? FAR : S.colours[l % S.colours.length]);
+    else put(i, isNaN(dev[i]) ? FAR : devRgb(dev[i] / range));
+  }
+  geo.attributes.color.needsUpdate = true;
+  document.querySelectorAll('#top [data-c]').forEach(b => b.classList.toggle('on', b.dataset.c === colour));
+  $('devRow').hidden = $('rangeRow').hidden = colour !== 'deviation';
+  $('opRow').hidden = colour !== 'operation';
+  const r = range * 1000;
+  $('lo').innerHTML = `<span class="cut">−${um(r)} µm cut in</span>`;
+  $('hi').innerHTML = `<span class="left">+${um(r)} µm left on</span>`;
+  $('rlabel').textContent = '± ' + um(r) + ' µm';
+  render();
+}
+document.querySelectorAll('#top [data-c]').forEach(b => b.onclick = () => { colour = b.dataset.c; paint(); });
+$('range').oninput = e => { range = RANGES[+e.target.value]; paint(); };
+{
+  const used = new Set(); for (let i = 0; i < N; i++) if (lab[i] < CAP) used.add(lab[i]);
+  $('opRow').innerHTML = S.labels.map((l, k) => used.has(k) ? `<span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:rgb(${S.colours[k % S.colours.length].join(',')})"></span> ${esc(l)}</span>` : '').join('');
+}
+
+// ---------------------------------------------------------------- summary
+const M = S.summary;
+function devText(v) {
+  if (v === null || v === undefined || isNaN(v)) return '<span class="mut">no design within 5 mm</span>';
+  const u = v * 1000;
+  return Math.abs(u) < 0.05 ? '<b>on size</b>' : u < 0 ? `<b class="cut">${um(-u)} µm cut in</b>` : `<b class="left">${um(u)} µm left on</b>`;
+}
+function panel() {
+  const g = M.largest_gouge, l = M.most_stock_left, o = M.overall || {};
+  let h = '<div class="big">';
+  h += g ? `<div data-at="${g.at}"><span class="mut">Largest cut-in</span><b class="cut">${um(g.um)} µm</b><span class="mut">${esc(g.operation || '')}</span></div>` : '<div><span class="mut">Largest cut-in</span><b>none</b></div>';
+  h += l ? `<div data-at="${l.at}"><span class="mut">Most stock left</span><b class="left">${um(l.um)} µm</b><span class="mut">${esc(l.face.kind)} face</span></div>` : '';
+  h += '</div><h3>Design surface measured</h3><table>';
+  const pr = (k, v, c) => v === undefined ? '' : `<tr><td class="${c || ''}">${k}</td><td class="n">${v}%</td></tr>`;
+  h += pr('cut in', o.cut_in_pct, 'cut') + pr('within 10 µm', o.within_10um_pct) + pr('within 50 µm', o.within_50um_pct) + pr('more than 50 µm left', o.over_50um_pct, 'left')
+    + pr('not machined here (over 5 mm left)', o.over_5mm_pct, 'mut') + pr('cut by chamfer, deburr, engraving, threads', o.intended_cut_pct, 'mut');
+  h += `</table><h3>Faces, worst first</h3><table><tr class="mut"><td>face</td><td class="n">least</td><td class="n">most</td><td class="n">RMS</td></tr>`;
+  for (const f of M.faces || []) {
+    const worst = (-f.min_um * 4 > f.max_um) ? f.min_at : f.max_at;
+    h += `<tr class="pick" data-at="${worst}"><td>${esc(f.kind)} <span class="mut">${f.area_mm2 >= 10 ? Math.round(f.area_mm2) : f.area_mm2.toPrecision(2)} mm²${f.intended_cut_um ? ' · intended ' + um(f.intended_cut_um) + ' µm' : ''}</span></td>`
+      + `<td class="n ${f.min_um < 0 ? 'cut' : ''}">${um(f.min_um)}</td><td class="n ${f.max_um > 10 ? 'left' : ''}">${um(f.max_um)}</td><td class="n">${um(f.rms_um)}</td></tr>`;
+  }
+  h += `</table><p class="mut">µm from the design along each face's normal: + left on, − cut in. Tap a row to go there. ${M.faces_measured} faces measured; ${M.faces_cut_into} cut into.</p>`;
+  const p = $('panel'); p.innerHTML = h;
+  p.querySelectorAll('[data-at]').forEach(e => e.onclick = () => {
+    const a = e.dataset.at.split(',').map(Number);
+    look(new THREE.Vector3(...a), Math.max(S.cell * 60, diag * 0.06));
+    mark(a, Math.max(S.cell * 2, diag * 0.002));
+    read(nearest(a), a);
+    if (innerWidth < 700) p.hidden = true;
+  });
+}
+$('sumb').onclick = () => { $('panel').hidden = !$('panel').hidden; $('sumb').classList.toggle('on', !$('panel').hidden); };
+$('fitb').onclick = fit;
+
+// ---------------------------------------------------------------- reading a spot
+function nearest(a) {
+  let best = 0, bd = Infinity;
+  for (let i = 0; i < N; i++) { const d = (pos[3 * i] - a[0]) ** 2 + (pos[3 * i + 1] - a[1]) ** 2 + (pos[3 * i + 2] - a[2]) ** 2; if (d < bd) { bd = d; best = i; } }
+  return best;
+}
+function read(i, p) {
+  const l = lab[i], out = $('readout');
+  const what = l === CAP ? '<span class="mut">a section through the stock (the edge of the simulated box)</span>' : devText(dev[i]);
+  const op = l < CAP ? `<div>cut by ${esc(S.labels[l])}</div>` : l === NONE ? '<div class="mut">uncut stock</div>' : '';
+  out.innerHTML = `${what}${op}<div class="mut num">${at(p)}</div>`;
+  out.hidden = false;
+}
+const ray = new THREE.Raycaster(), ptr = new THREE.Vector2();
+let down = null;
+canvas.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
+  const r = canvas.getBoundingClientRect();
+  ptr.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  const hit = ray.intersectObject(mesh)[0];
+  if (!hit) { $('readout').hidden = true; marker.visible = false; render(); return; }
+  const f = hit.face, p = hit.point;
+  let best = f.a, bd = Infinity;
+  for (const i of [f.a, f.b, f.c]) { const d = Math.hypot(pos[3 * i] - p.x, pos[3 * i + 1] - p.y, pos[3 * i + 2] - p.z); if (d < bd) { bd = d; best = i; } }
+  read(best, [p.x, p.y, p.z]);
+  mark([p.x, p.y, p.z], hit.distance * 0.006);
+});
+// double-click / double-tap: orbit round that spot
+canvas.addEventListener('dblclick', e => {
+  const r = canvas.getBoundingClientRect();
+  ptr.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  const hit = ray.intersectObject(mesh)[0];
+  if (hit) look(hit.point, hit.distance * 0.5);
+});
+
+function render() {
+  const r = canvas.getBoundingClientRect();
+  if (canvas.width !== Math.round(r.width * renderer.getPixelRatio()) || canvas.height !== Math.round(r.height * renderer.getPixelRatio())) {
+    renderer.setSize(r.width, r.height, false);
+    camera.aspect = r.width / Math.max(1, r.height);
+    camera.updateProjectionMatrix();
+  }
+  head.position.copy(camera.position).sub(controls.target);
+  renderer.render(scene, camera);
+}
+controls.addEventListener('change', render);
+addEventListener('resize', render);
+
+$('title').textContent = S.note;
+panel(); paint(); fit();
+if (innerWidth >= 900) { $('panel').hidden = false; $('sumb').classList.add('on'); }
+$('loading').hidden = true;
+render();
+// renders on demand; one more pass in case the canvas size settled late
+requestAnimationFrame(render);
+requestAnimationFrame(() => requestAnimationFrame(() => { if (window.RcadApp) RcadApp.ready(); }));
+})();
+</script>
+</body>
+</html>

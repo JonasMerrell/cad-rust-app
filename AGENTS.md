@@ -136,7 +136,8 @@ shown the same way: import it, then export the page.
     rcad run show.json
 
 For a Simulation tab the matching page is `export_simulation_web`. For machining work the matching pages are `export_cam_simulation` (toolpath
-playback) and `export_setup_sheet`.
+playback, or with `detail` the high-detail result: the surface coloured by deviation from the design or by
+operation, tap to read µm) and `export_setup_sheet`.
 
 ## Tools
 
@@ -180,7 +181,7 @@ playback) and `export_setup_sheet`.
 | `import_tool_library` | import a Fusion 360 tool library (.json or .tools) or a tools.json into My tools, optionally adding every tool to a setup |
 | `cam_soft_jaws` | hold a setup's part in soft jaws shaped to it (grip depth, gap, clearance, blank size, cutter); they act as fixtures, `machine_jaws` makes the tab that cuts the pocket in the blanks, or with `printed` the jaws (or with `one_piece` one block that sits on the vise bed, split by a slit with rounded ends) go to a Part Studio (`print_jaws`) and `export_step` writes them for the slicer; `mount` adds screw holes and the vise around them (`gen3_insert_bar`, `top_jaw`, or your own hole pattern) |
 | `export_setup_sheet` | save an HTML setup sheet for the operator: stock, work zero, fixtures, setup pictures (iso with the vise, top and front with stock sizes), tool drawings, a toolpath picture per operation and the simulation result |
-| `export_cam_simulation` | save the simulation as a self-contained HTML page that plays the toolpaths back in a browser: stock being cut, tool and holder, toolpath, fixtures, part and the machine moving with the axes; play, speed, time line with operations and problems, step move by move |
+| `export_cam_simulation` | save the simulation as a self-contained HTML page that plays the toolpaths back in a browser: stock being cut, tool and holder, toolpath, fixtures, part and the machine moving with the axes; play, speed, time line with operations and problems, step move by move. With `detail` (as `simulate_cam` `detail`) the page is the high-detail result instead: the surface shaded to read the finish, coloured by deviation in µm or by operation, tap a spot to read it, the worst faces to go to |
 | `plan_part_job` | the standard two-station part job (op 1 from the raw blank in one vise station, op 2 flipped in the other, one job with first/cycle/last programs): from the part, the measured blank, its material and the carrier's locating bores it makes both setups and the standard operations (Find stock from the saved vise location, facing, power-budget adaptive roughing in laps, the whole side profile in one finishing pass, carrier bores, edge breaks; op 2: a stop to blow the bores out, Find bores, facing, the band rough, the seam chamfer), checks where the op 1 / op 2 seam falls, takes the part's own operations as `extra`, overrides (`ops`) and `skip`, adds everything with `build: false` and returns the exact steps; see docs/part-job.md |
 | `cam_template` | list, save, apply or delete operation templates (operations and their tools, without part-specific heights and picks) |
 | `cam_op` / `cam_info` | add, edit, reorder or delete operations (2.5D, plus 3D adaptive, parallel, waterline, scallop, pencil and deburr, and trace / vcarve on the Part Studio's `sketches`; `rest` to cut only what is left); toolpath stats, cycle time and warnings |

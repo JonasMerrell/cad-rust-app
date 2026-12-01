@@ -23,6 +23,26 @@ schedule) is unchanged and still makes the crash, gouge and load checks.
   worst first with their least, most, mean and RMS deviation in µm. Cuts by chamfer, deburr, trace, V-carve,
   tap and thread operations are `intended_cut_um`, not gouges. Positions are in work coordinates.
 
+## As a web page
+
+`export_cam_simulation` with `detail` (the same `box`, `cell`, `upto_operation`, `spacing`, `range` and
+`colour`) writes the result as one self-contained `.html` page instead of the toolpath playback, and returns
+the same summary:
+
+```json
+{"tool": "export_cam_simulation", "args": {"cam": 1, "detail": {}, "path": "car-hd.html"}}
+{"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"box": {"min": [3, 4, -5], "max": [8, 9, -0.4]}, "range": 0.02}, "path": "corner.html"}}
+```
+
+The page shows the surface at the same detail as the pictures (about 1.5 million triangles, 6–14 MB), lit
+with a raking light so scallops and steps show. It has three colourings: *Finish* (plain metal, for reading
+the surface), *Deviation* (blue left on, red cut in, with a slider for the µm at full colour) and *Operation*
+(with a key). Tapping a spot reads its deviation in µm, the operation that cut it and where it is in work
+coordinates. Double-clicking orbits round that spot. The summary panel shows the largest cut-in and the most
+stock left, the share of the design within 10 and 50 µm, and the faces worst first; tapping one of them goes
+there. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
+comes from cdn.jsdelivr.net.
+
 ## How it works
 
 Each setup cuts along its own spindle axis. Over a grid in that setup's frame (`cam_hd::envelope_cpu`)

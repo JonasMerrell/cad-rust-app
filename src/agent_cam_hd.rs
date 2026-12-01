@@ -21,6 +21,8 @@ pub struct Ask {
     pub upto_op: Option<u64>,
     /// Sample spacing on the design's faces, mm.
     pub spacing: Option<f64>,
+    /// About how many triangles the chosen spacing gives the box.
+    pub target: f64,
 }
 
 impl Ask {
@@ -41,7 +43,7 @@ impl Ask {
         if cell.is_some_and(|c| !(c >= 0.001)) {
             return Err("detail.cell: the grid spacing in mm, at least 0.001".into());
         }
-        Ok(Ask { bx, cell, upto_op: v.get("upto_operation").and_then(|x| x.as_u64()), spacing: v.get("spacing").and_then(|x| x.as_f64()) })
+        Ok(Ask { bx, cell, upto_op: v.get("upto_operation").and_then(|x| x.as_u64()), spacing: v.get("spacing").and_then(|x| x.as_f64()), target: 3e6 })
     }
 }
 
@@ -64,6 +66,11 @@ pub struct Detail {
     pub summary: Value,
     /// The operation of each move's toolpath, by global move index.
     pub op_of: Box<dyn Fn(u32) -> Option<u64>>,
+    /// The work zero in setup coordinates (work = rot · part − origin).
+    pub origin: DVec3,
+    /// "operation (setup)" of every operation in the chain, and each move's index into it.
+    pub labels: Vec<String>,
+    pub label_of: Box<dyn Fn(u32) -> Option<usize>>,
 }
 
 impl Session {
@@ -105,7 +112,7 @@ impl Session {
         if !(hi.x > lo.x && hi.y > lo.y && hi.z > lo.z) {
             return Err("detail.box is outside the stock".into());
         }
-        let cell = ask.cell.unwrap_or_else(|| auto_cell(lo, hi, 3e6));
+        let cell = ask.cell.unwrap_or_else(|| auto_cell(lo, hi, ask.target));
         // the grid can't have more than ~2.5e9 points in the box
         let e = (hi - lo) / cell;
         if e.x * e.y * e.z > 2.5e9 && ask.cell.is_some() {
@@ -176,6 +183,32 @@ impl Session {
             let cam = &self.ws.cams[chain[si]];
             Some(format!("{} ({})", cam.op(op).map(|o| o.name.clone()).unwrap_or_default(), cam.name))
         };
+        // every operation of the chain once, as "name (setup)", and each toolpath's place in that list
+        let mut labels: Vec<String> = vec![];
+        let mut path_label: Vec<Vec<usize>> = vec![];
+        for (si, s) in job.setups.iter().enumerate() {
+            let cam = &self.ws.cams[chain[si]];
+            let mut row = vec![];
+            for &op in &s.path_ops {
+                let l = format!("{} ({})", cam.op(op).map(|o| o.name.clone()).unwrap_or_default(), cam.name);
+                let k = labels.iter().position(|x| *x == l).unwrap_or_else(|| {
+                    labels.push(l);
+                    labels.len() - 1
+                });
+                row.push(k);
+            }
+            path_label.push(row);
+        }
+        let firsts2: Vec<u32> = job.setups.iter().map(|s| s.first).collect();
+        let segs2: Vec<Vec<u32>> = job.setups.iter().map(|s| s.segs.iter().map(|g| g.path).collect()).collect();
+        let label_of = move |k: u32| -> Option<usize> {
+            if k == NONE || k == CAP {
+                return None;
+            }
+            let si = firsts2.iter().rposition(|f| *f <= k)?;
+            let p = *segs2[si].get((k - firsts2[si]) as usize)?;
+            path_label[si].get(p as usize).copied()
+        };
         let overall = {
             let o = crate::cam_hd_dev::Overall::of(&faces);
             let pct = |n: usize| (n as f64 / o.samples.max(1) as f64 * 1000.0).round() / 10.0;
@@ -194,7 +227,7 @@ impl Session {
             "time_s": {"build": round(t_build), "envelope": round(t_env), "surface": round(t_mesh), "compare": round(t_dev), "total": round(t0.elapsed().as_secs_f64())},
             "note": "deviation from the design along each face's normal: + stock left on, - cut into the part, in micrometres; cuts by chamfer, deburr, trace, vcarve, tap and thread operations are intended_cut_um, not gouges; faces listed worst first (40 at most); beyond_reach counts samples with more than 5 mm on them (not machined there); positions in this setup's work coordinates",
         });
-        Ok(Detail { mesh, dev: vec![], part: pref, rot, summary, op_of: Box::new(op_of) })
+        Ok(Detail { mesh, dev: vec![], part: pref, rot, summary, op_of: Box::new(op_of), origin: o, labels, label_of: Box::new(label_of) })
     }
 }
 
@@ -307,4 +340,76 @@ pub fn dev_rgb(x: f64) -> [u8; 3] {
     let mix = |a: [f64; 3], b: [f64; 3], t: f64| [0, 1, 2].map(|k| (a[k] + (b[k] - a[k]) * t).round() as u8);
     let (white, blue, red) = ([235.0, 235.0, 230.0], [40.0, 110.0, 230.0], [225.0, 40.0, 40.0]);
     if x >= 0.0 { mix(white, blue, x) } else { mix(white, red, -x) }
+}
+
+/// The high-detail result as a web page (`export_cam_simulation` `detail`): one self-contained .html with
+/// the surface shaded for reading the finish, coloured by deviation or by operation, tap to read a spot,
+/// and the summary with the worst faces to go to. Positions are in the setup's work coordinates.
+pub fn page(d: &mut Detail, title: &str, colour: &str, range: f64) -> R<String> {
+    use std::io::Write;
+    d.deviations();
+    let m = &d.mesh;
+    let mut blob: Vec<u8> = vec![];
+    let mut put = |bytes: Vec<u8>, n: usize| -> Value {
+        while blob.len() % 4 != 0 {
+            blob.push(0);
+        }
+        let o = blob.len();
+        blob.extend(bytes);
+        json!([o, n])
+    };
+    let mut pos = Vec::with_capacity(m.pos.len() * 12);
+    let mut nrm = Vec::with_capacity(m.pos.len() * 3);
+    for (p, n) in m.pos.iter().zip(&m.nrm) {
+        let w = d.rot * DVec3::from(p.map(|x| x as f64)) - d.origin;
+        let n = (d.rot * DVec3::from(n.map(|x| x as f64))).normalize_or_zero();
+        pos.extend([w.x as f32, w.y as f32, w.z as f32].iter().flat_map(|x| x.to_le_bytes()));
+        nrm.extend([n.x, n.y, n.z].map(|x| (x * 127.0).round().clamp(-127.0, 127.0) as i8 as u8));
+    }
+    let lab: Vec<u8> =
+        m.by.iter().map(|&b| if b == CAP { 65534u16 } else { (d.label_of)(b).map(|k| k.min(65533) as u16).unwrap_or(65535) }).flat_map(|x| x.to_le_bytes()).collect();
+    let dev: Vec<u8> = d.dev.iter().flat_map(|x| x.to_le_bytes()).collect();
+    // each triangle wound to face the way its vertices' normals do (the browser lights a triangle's front side)
+    let mut tri = m.idx.clone();
+    let mut flipped = 0usize;
+    for t in tri.chunks_mut(3) {
+        let v = |i: u32| DVec3::from(m.pos[i as usize].map(|x| x as f64));
+        let g = (v(t[1]) - v(t[0])).cross(v(t[2]) - v(t[0]));
+        let n: DVec3 = t.iter().map(|&i| DVec3::from(m.nrm[i as usize].map(|x| x as f64))).sum();
+        if g.dot(n) < 0.0 {
+            t.swap(1, 2);
+            flipped += 1;
+        }
+    }
+    if std::env::var_os("CAD_TIME").is_some() {
+        eprintln!("hd page: {flipped} of {} triangles turned to face their normals", tri.len() / 3);
+    }
+    let idx: Vec<u8> = tri.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let n = m.pos.len();
+    let spec_pos = put(pos, 3 * n);
+    let spec_nrm = put(nrm, 3 * n);
+    let spec_dev = put(dev, n);
+    let spec_lab = put(lab, n);
+    let spec_idx = put(idx, m.idx.len());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&blob).map_err(|e| e.to_string())?;
+    let packed = gz.finish().map_err(|e| e.to_string())?;
+    let s = &d.summary;
+    let note = format!(
+        "{} · {} triangles at a {} mm grid · {} · positions in work coordinates",
+        title,
+        s["triangles"],
+        s["cell_mm"],
+        s["setups"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" → ")).unwrap_or_default()
+    );
+    let spec = json!({
+        "pos": spec_pos, "nrm": spec_nrm, "dev": spec_dev, "lab": spec_lab, "idx": spec_idx,
+        "labels": d.labels, "colours": crate::cam_sim::PATH_COLOURS, "range": range, "colour": colour,
+        "cell": s["cell_mm"], "summary": s, "note": note,
+    });
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&packed);
+    let data = format!("window.HD = {}; window.BLOB64 = \"{b64}\";", serde_json::to_string(&spec).map_err(|e| e.to_string())?.replace("</", "<\\/"));
+    let esc = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    Ok(include_str!("cam_hd_web.html").replacen("__TITLE__", &esc, 1).replacen("/*__DATA__*/", &data, 1))
 }
