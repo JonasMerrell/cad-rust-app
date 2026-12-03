@@ -88,12 +88,60 @@ impl Session {
     }
 
     pub(super) fn cam_detail(&mut self, ci: usize, ask: &Ask) -> R<Detail> {
+        self.cam_detail_from(ci, ask, None)
+    }
+
+    /// A posted program's text for each setup it runs: a job's program (several stations) split at its
+    /// station switches, else all of it for `ci`.
+    pub(super) fn program_parts(&mut self, ci: usize, text: &str) -> R<Vec<(String, String)>> {
+        let name = self.ws.cams[ci].name.clone();
+        // the job this setup is a station of: one it leads, or one that lists it
+        let lead = (0..self.ws.cams.len()).find(|&k| !self.ws.cams[k].with.is_empty() && (k == ci || self.ws.cams[k].with.contains(&name)));
+        if let Some(l) = lead {
+            if let Some(j) = self.cam_job(l, &json!({}))? {
+                let mut parts: Vec<(String, String)> = vec![];
+                for (si, t) in j.split_program(text) {
+                    let n = j.stations[si].cam.name.clone();
+                    // a station's stretches (first, cycle, last) together: cutting again what is cut changes nothing
+                    match parts.iter_mut().find(|p| p.0 == n) {
+                        Some(p) => p.1.push_str(&t),
+                        None => parts.push((n, t)),
+                    }
+                }
+                if !parts.is_empty() {
+                    return Ok(parts);
+                }
+            }
+        }
+        Ok(vec![(name, text.to_string())])
+    }
+
+    /// The high-detail run with the moves of the setups a posted program runs read from it (`program`: the
+    /// program's text for each setup, by name; see `program_parts`) instead of the toolpaths they make now.
+    /// Arcs are cut into lines within `ARC_SAG` of them.
+    pub(super) fn cam_detail_from(&mut self, ci: usize, ask: &Ask, program: Option<&[(String, String)]>) -> R<Detail> {
         let t0 = std::time::Instant::now();
         let chain = self.hd_chain(ci)?;
         let mut built: Vec<(crate::cam::Cam, Part, Vec<crate::cam_paths::Toolpath>)> = vec![];
         for &k in &chain {
             let (part, paths, _) = self.cam_build_from(k)?;
             built.push((self.ws.cams[k].clone(), part, paths));
+        }
+        if let Some(prog) = program {
+            let name = &self.ws.cams[ci].name;
+            if !prog.iter().any(|p| &p.0 == name) {
+                return Err(format!("the program has no moves for {name}"));
+            }
+            for (c, part, paths) in built.iter_mut() {
+                let Some((_, text)) = prog.iter().find(|p| p.0 == c.name) else { continue };
+                let o = cam_paths::work_origin(c, part);
+                let stock = cam_paths::stock_box(c, part);
+                let safe = stock.1.z.max(part.hi.z) + 25.0;
+                *paths = crate::cam_verify::parse_fine(text, c, o, safe, ARC_SAG)?;
+                if paths.iter().all(|p| p.moves.is_empty()) {
+                    return Err(format!("the program has no moves for {}", c.name));
+                }
+            }
         }
         let t_build = t0.elapsed().as_secs_f64();
         let studio = self.ws.cams[ci].studio;
@@ -103,6 +151,9 @@ impl Session {
         detail_of(&built, &bodies, ask, t_build)
     }
 }
+
+/// How far the lines a posted arc is read as may stray from it, mm: well under the finest grid.
+pub const ARC_SAG: f64 = 0.0002;
 
 /// The bodies a setup machines, as the design to compare with: those it picks, or every part not hidden.
 pub fn design_bodies<'a>(bodies: &'a [crate::kernel::BodyMesh], doc: Option<&crate::doc::Document>, sel: &[crate::doc::BodyId]) -> Vec<&'a crate::kernel::BodyMesh> {
