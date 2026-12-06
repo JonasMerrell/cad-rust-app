@@ -492,30 +492,71 @@ pub fn page(d: &mut Detail, title: &str, colour: &str, range: f64) -> R<String> 
     Ok(include_str!("cam_hd_web.html").replacen("__TITLE__", &esc, 1).replacen("/*__DATA__*/", &data, 1))
 }
 
-/// Long side of the starting-stock height map in the page.
+/// Long side of the starting-stock height map in the page: at least this, finer (up to `H0_MAX`) where the
+/// simulation's grid is.
 const H0_RES: usize = 1024;
+const H0_MAX: usize = 2048;
 
-/// The playback of the last setup's moves for the page: the moves in the setup's frame (relative to the box's
-/// centre) with their cutters, operations and times, and the height map of the stock they start from (the stock
-/// box, or what the setups before left). The page sweeps the moves on the GPU, with the same envelope as
-/// `Cutter::envelope`, into a fine height map as it plays.
+/// The playback of the whole job for the page: every setup's moves in order, each setup in its own frame (as the
+/// spindle sees it, relative to its box's centre) with their cutters, operations and times, and the height map of
+/// the stock it starts from (the stock box for the first, what the setups before leave for the others, worked out
+/// by the simulation). The page sweeps the moves on the GPU, with the same envelope as `Cutter::envelope`, into a
+/// fine height map as it plays, and goes on to the next setup's map when one ends.
 fn playback(d: &Detail, put: &mut dyn FnMut(Vec<u8>, usize) -> Value) -> R<Value> {
     use crate::cam_hd::Shape;
     let job = &d.job;
-    let s = job.setups.last().ok_or("no setups")?;
-    let rot = s.rot;
-    // the box in the setup's frame
+    let last = job.setups.last().ok_or("no setups")?;
+    // every setup is shown where the last one's box is, in its work coordinates
+    let (_, _, c_last) = setup_box(d, last.rot);
+    let names = d.summary["setups"].as_array().cloned().unwrap_or_default();
+    let mut setups = vec![];
+    let mut total = 0usize;
+    for (si, s) in job.setups.iter().enumerate() {
+        let n = (d.upto.saturating_sub(s.first) as usize).min(s.segs.len());
+        if n == 0 && si > 0 {
+            break;
+        }
+        total += n;
+        setups.push(playback_setup(d, s, n, names.get(si).cloned().unwrap_or(json!("")), put)?);
+    }
+    let cutters: Vec<Value> = job
+        .cutters
+        .iter()
+        .map(|t| match t.shape {
+            Shape::Bull { cr } => json!([t.r, 0, cr, 0]),
+            Shape::Cone { tip, tanb } => json!([t.r, 1, tip, tanb]),
+            Shape::Taper { tr, half } => json!([t.r, 2, tr, half]),
+        })
+        .collect();
+    Ok(json!({
+        "setups": setups, "n": total, "cutters": cutters,
+        // work coordinates = positions relative to a setup's box centre + work
+        "work": [c_last.x - d.origin.x, c_last.y - d.origin.y, c_last.z - d.origin.z],
+    }))
+}
+
+/// The box in a setup's frame (`rot`: part → setup): its corners and centre.
+fn setup_box(d: &Detail, rot: glam::DMat3) -> (DVec3, DVec3, DVec3) {
     let (mut blo, mut bhi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for k in 0..8 {
         let p = rot * DVec3::new([d.lo.x, d.hi.x][k & 1], [d.lo.y, d.hi.y][(k >> 1) & 1], [d.lo.z, d.hi.z][(k >> 2) & 1]);
         blo = blo.min(p);
         bhi = bhi.max(p);
     }
-    let c = (blo + bhi) / 2.0;
+    (blo, bhi, (blo + bhi) / 2.0)
+}
+
+/// One setup's playback: its first `n` moves and the stock it starts from.
+fn playback_setup(d: &Detail, s: &crate::cam_hd::Setup, n: usize, name: Value, put: &mut dyn FnMut(Vec<u8>, usize) -> Value) -> R<Value> {
+    let job = &d.job;
+    let rot = s.rot;
+    // the box in the setup's frame
+    let (blo, bhi, c) = setup_box(d, rot);
     let ext = bhi - blo;
-    let step = ext.x.max(ext.y) / H0_RES as f64;
-    let nx = ((ext.x / step).ceil() as usize).clamp(1, H0_RES);
-    let ny = ((ext.y / step).ceil() as usize).clamp(1, H0_RES);
+    let res = ((ext.x.max(ext.y) / d.cell.max(1e-6)).ceil() as usize).clamp(H0_RES, H0_MAX);
+    let step = ext.x.max(ext.y) / res as f64;
+    let nx = ((ext.x / step).ceil() as usize).clamp(1, res);
+    let ny = ((ext.y / step).ceil() as usize).clamp(1, res);
     // the top of the stock the setup starts from, as the spindle sees it
     let mut top = vec![f32::NAN; nx * ny];
     let mut raster = |t: [DVec3; 3]| {
@@ -571,7 +612,6 @@ fn playback(d: &Detail, put: &mut dyn FnMut(Vec<u8>, usize) -> Value) -> R<Value
         .flat_map(|x| x.to_le_bytes())
         .collect();
     // the moves
-    let n = (d.upto.saturating_sub(s.first) as usize).min(s.segs.len());
     let rel = |p: DVec3| [(p.x - c.x) as f32, (p.y - c.y) as f32, (p.z - c.z) as f32];
     let mut a = Vec::with_capacity(n * 12);
     let mut b = Vec::with_capacity(n * 12);
@@ -585,23 +625,10 @@ fn playback(d: &Detail, put: &mut dyn FnMut(Vec<u8>, usize) -> Value) -> R<Value
         lab.extend(((d.label_of)(s.first + k as u32).map(|l| l.min(65534)).unwrap_or(65535) as u16).to_le_bytes());
         secs.extend(s.secs.get(k).copied().unwrap_or(0.0).to_le_bytes());
     }
-    let cutters: Vec<Value> = job
-        .cutters
-        .iter()
-        .map(|t| match t.shape {
-            Shape::Bull { cr } => json!([t.r, 0, cr, 0]),
-            Shape::Cone { tip, tanb } => json!([t.r, 1, tip, tanb]),
-            Shape::Taper { tr, half } => json!([t.r, 2, tr, half]),
-        })
-        .collect();
-    let setup = d.summary["setups"].as_array().and_then(|a| a.last()).cloned().unwrap_or(json!(""));
     Ok(json!({
-        "setup": setup, "earlier": s.first > 0, "n": n,
+        "setup": name, "earlier": s.first > 0, "n": n,
         "lo": [blo.x - c.x, blo.y - c.y, blo.z - c.z], "hi": [bhi.x - c.x, bhi.y - c.y, bhi.z - c.z],
-        // work coordinates = these + work
-        "work": [c.x - d.origin.x, c.y - d.origin.y, c.z - d.origin.z],
         "h0": {"nx": nx, "ny": ny, "data": put(h0, nx * ny)},
         "a": put(a, 3 * n), "b": put(b, 3 * n), "cut": put(cut, n), "lab": put(lab, n), "secs": put(secs, n),
-        "cutters": cutters,
     }))
 }

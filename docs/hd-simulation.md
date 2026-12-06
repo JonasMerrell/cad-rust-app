@@ -40,13 +40,18 @@ the surface), *Deviation* (blue left on, red cut in, with a slider for the µm a
 (with a key). Tapping a spot reads its deviation in µm, the operation that cut it and where it is in work
 coordinates. Double-clicking orbits round that spot. The summary panel shows the largest cut-in and the most
 stock left, the share of the design within 10 and 50 µm, and the faces worst first; tapping one of them goes
-there. *Playback* (the page opens on it) shows the setup's cuts happening: the moves are swept again in the browser,
+there. *Playback* (the page opens on it) shows the whole job's cuts happening, every setup of the chain one after
+the other: the moves are swept again in the browser,
 on the GPU (WebGL2), in order, into a height map over the box (1024, 2048 or 4096 pixels along its longer side:
 50 µm on a 100 mm part, 8 µm in a 16 mm box at 2048). Each move draws its footprint and every pixel takes the
 lowest its cutter's surface reaches there over the whole move, with the same envelope as the simulation, so
 the scallops, steps and rounds come out as they are cut. The colour target keeps which move cut each pixel, for
 the operation colours and the last moments' cuts, which glow orange. The map starts from the stock the setup
-gets: the stock box, or the top of what the setups before left, worked out by the simulation. Playing on runs
+gets: the stock box for the first, and for each one after it the top of what the setups before left, worked out
+by the simulation. When a setup ends the next one starts on its own map, turned over as it is clamped, in the
+same place on the screen; the time line runs through all of them (a gap between setups) and says which setup is
+playing. Only the setup on show keeps its map, so 4096 (and 8192, where the graphics card takes it) stay usable
+on long jobs. Playing on runs
 only the moves since the last frame; going back starts again from the stock. The tool's cutting end moves with
 it, and the time line shows the operations, the time and the move. Playback is as the spindle sees the setup (a
 height map), so it doesn't show undercuts, which the result does. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
@@ -69,6 +74,8 @@ The card at the right has:
   coordinates.
 - The largest cut-in, the most stock left, the share of the design within 10 and 50 µm, and the worst faces;
   clicking one goes there and marks it.
+- *Play* writes that page to a temporary file and opens it in the browser on its playback: every setup of
+  the chain cut one after the other, swept at micrometres on the graphics card.
 - *Save as web page…* writes the page described above, with the colouring and range picked.
 
 ## The posted program

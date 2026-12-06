@@ -89,7 +89,8 @@ pub struct HdUi {
     marker: Option<DVec3>,
     /// The view goes to the box when this run arrives.
     fit_next: bool,
-    export: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    /// A page being written: opened in the browser when done (Play) or just saved.
+    export: Option<(bool, Receiver<Result<std::path::PathBuf, String>>)>,
 }
 
 /// The result is what the view shows.
@@ -120,11 +121,16 @@ fn want(app: &App) -> RunKey {
 
 /// Start a run when what is shown isn't what is asked for, collect finished runs and page exports.
 pub fn step(app: &mut App, ctx: &egui::Context) {
-    if let Some(rx) = &app.cam.hd.export {
+    if let Some((open, rx)) = &app.cam.hd.export {
+        let open = *open;
         match rx.try_recv() {
             Ok(r) => {
                 app.cam.hd.export = None;
                 match r {
+                    Ok(p) if open => {
+                        crate::printing::open_url(&p.to_string_lossy());
+                        app.flash_info("The playback opened in the browser", Some(std::time::Duration::from_secs(3)));
+                    }
                     Ok(p) => app.flash_info(format!("Saved {}", p.display()), Some(std::time::Duration::from_secs(3))),
                     Err(e) => app.flash(format!("Could not save: {e}"), ToastKind::Error),
                 }
@@ -473,17 +479,29 @@ fn at_of(v: &Value) -> Option<[f64; 3]> {
     Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
 }
 
-fn save_page(app: &mut App) {
+/// Write the page (with the playback of every setup's cuts): to a file the user picks, or with `play` to a
+/// temporary file that then opens in the browser.
+fn save_page(app: &mut App, play: bool) {
     let Some(res) = &app.cam.hd.res else { return };
     let Some(c) = crate::cam_ui::cam(app) else { return };
     let name: String = c.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "-_".contains(ch) { ch } else { '_' }).collect();
     let title = format!("{} · high detail", c.name);
     let detail = res.detail.clone();
     let (colour, range) = (app.cam.hd.colour.key(), app.cam.hd.range_um / 1000.0);
-    let Some(p) = app.save_file_dialog("Web page", &["html", "htm"], format!("{name} high detail.html")) else { return };
+    let p = if play {
+        let dir = std::env::temp_dir().join("rcad-high-detail");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            app.flash(format!("Could not make {}: {e}", dir.display()), ToastKind::Error);
+            return;
+        }
+        dir.join(format!("{name} playback.html"))
+    } else {
+        let Some(p) = app.save_file_dialog("Web page", &["html", "htm"], format!("{name} high detail.html")) else { return };
+        p
+    };
     let (tx, rx) = std::sync::mpsc::channel();
-    app.cam.hd.export = Some(rx);
-    app.flash_info("Saving the page…", None);
+    app.cam.hd.export = Some((play, rx));
+    app.flash_info(if play { "Making the playback…" } else { "Saving the page…" }, None);
     std::thread::spawn(move || {
         let r = match detail.lock() {
             Ok(mut d) => hd::page(&mut d, &title, colour, range).and_then(|text| std::fs::write(&p, text).map_err(|e| e.to_string())).map(|_| p),
@@ -634,6 +652,14 @@ fn card_body(app: &mut App, ui: &mut Ui) {
         if ui.button("Fit").on_hover_text("Fit the view to the result").clicked() {
             fit(app);
         }
+        let busy = app.cam.hd.export.is_some();
+        if ui
+            .add_enabled(!busy, egui::Button::new(if busy { "Making…" } else { "Play" }))
+            .on_hover_text("Watch every setup's cuts, one after the other, swept at micrometres on the graphics card (opens in the browser)")
+            .clicked()
+        {
+            save_page(app, true);
+        }
     });
     if app.cam.hd.boxing {
         ui.label(RichText::new("Drag over the part (right drag still turns the view)").color(theme::muted()).size(11.0));
@@ -706,7 +732,7 @@ fn card_body(app: &mut App, ui: &mut Ui) {
         .on_hover_text("One .html with this result and a playback of the cuts, for any browser")
         .clicked()
     {
-        save_page(app);
+        save_page(app, false);
     }
 }
 
