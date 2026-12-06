@@ -188,8 +188,9 @@ pub fn navigate(app: &mut App, ui: &Ui, resp: &egui::Response, free_drag: bool) 
         }
     }
     let (pos, scroll, pinch) = ui.input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta.y, i.zoom_delta()));
-    // the feature dialog floats over the viewport; scrolling its lists must not zoom
-    let over_dialog = |p: Pos2| ui.ctx().layer_id_at(p).map(|l| l.id) == Some(egui::Id::new("feature-dialog"));
+    // the feature dialog and the sketch's dimension box float over the viewport; scrolling their
+    // lists or stepping their values with the wheel must not zoom
+    let over_dialog = |p: Pos2| ui.ctx().layer_id_at(p).map(|l| l.id).is_some_and(|id| id == egui::Id::new("feature-dialog") || id == egui::Id::new("dim-edit"));
     if let Some(p) = pos {
         if rect.contains(p) && !over_dialog(p) {
             let local = Vec2::new(p.x - rect.min.x, p.y - rect.min.y);

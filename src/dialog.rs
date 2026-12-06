@@ -402,6 +402,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             te = te.text_color(theme::error_soft());
                         }
                         let r = ui.add(te);
+                        // the wheel over the box steps a plain number (Shift fine, Ctrl coarse)
+                        if let Some((n, mods)) = crate::value_step::wheel(ui, r.rect) {
+                            let st = crate::value_step::step(kind, units, crate::value_step::Size::from_mods(mods));
+                            if let Some(t) = crate::value_step::step_text(s, n, st, kind) {
+                                *s = t;
+                                *changed = true;
+                                WHEEL.with(|w| w.set(Some(r.id)));
+                            }
+                        }
                         if !unit.is_empty() {
                             ui.label(RichText::new(unit).color(theme::muted()).size(12.0));
                         }
@@ -765,6 +774,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("{} · Enter to accept, Esc to cancel", hint_for(kind))).color(theme::muted()).size(12.0));
                 if changed {
+                    // a wheel burst on one box is one undo step inside the dialog
+                    if let Some(id) = WHEEL.with(|w| w.take()) {
+                        if crate::value_step::burst_starts(ui.ctx(), id) {
+                            app.dialog_step();
+                        }
+                    }
                     if let Some(f) = app.doc.feature_mut(fid) {
                         f.op = op.clone();
                     }
@@ -840,6 +855,8 @@ const ROW_H: f32 = 20.0;
 
 thread_local! {
     static ENTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The value box the wheel stepped this frame.
+    static WHEEL: std::cell::Cell<Option<egui::Id>> = const { std::cell::Cell::new(None) };
 }
 
 fn hint_for(kind: &str) -> String {

@@ -4071,7 +4071,9 @@ pub fn overlay(app: &mut App, ui: &Ui, painter: &egui::Painter, rect: egui::Rect
         egui::Area::new(egui::Id::new("text-edit")).order(egui::Order::Foreground).fixed_pos(pos + egui::vec2(0.0, 6.0)).show(painter.ctx(), |ui| {
             egui::Frame::new().fill(theme::bg()).stroke(Stroke::new(1.0, theme::accent())).corner_radius(4).inner_margin(4).show(ui, |ui| {
                 let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Text").desired_width(160.0));
-                if !r.has_focus() && !r.lost_focus() {
+                // the first frame, and after a wheel step: select the whole value so typing replaces it
+                let reselect = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("dim-edit-reselect"))).unwrap_or(false);
+                if reselect || (!r.has_focus() && !r.lost_focus()) {
                     r.request_focus();
                 }
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -4145,14 +4147,24 @@ pub fn overlay(app: &mut App, ui: &Ui, painter: &egui::Painter, rect: egui::Rect
             return;
         };
         let Some(a) = dim_anchor(&sk, c) else { return };
-        let pos = to_screen(app, &fr, rect, a + DVec2::from(c.dim().map(|d| d.offset).unwrap_or_default()));
+        let mut pos = to_screen(app, &fr, rect, a + DVec2::from(c.dim().map(|d| d.offset).unwrap_or_default()));
+        // while the wheel steps the value the box stays put under the pointer, though the dimension moves
+        let pin = egui::Id::new(("dim-edit-pin", i));
+        let now = painter.ctx().input(|inp| inp.time);
+        if let Some((p, t)) = painter.ctx().data(|d| d.get_temp::<(Pos2, f64)>(pin)) {
+            if now - t < 0.8 {
+                pos = p;
+                painter.ctx().request_repaint_after(std::time::Duration::from_millis(850));
+            }
+        }
         let angle = c.is_angle();
         let positive = matches!(c, Constraint::Length { .. } | Constraint::Radius { .. } | Constraint::Diameter { .. } | Constraint::RadialDistance { .. });
         let (vars, _) = app.doc.var_values();
         let units = app.doc.units;
         let mut done = None;
+        let mut wheel = None;
         egui::Area::new(egui::Id::new("dim-edit")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_CENTER).fixed_pos(pos).show(painter.ctx(), |ui| {
-            egui::Frame::new().fill(theme::bg()).stroke(Stroke::new(1.0, theme::accent())).corner_radius(4).inner_margin(2).show(ui, |ui| {
+            let frame = egui::Frame::new().fill(theme::bg()).stroke(Stroke::new(1.0, theme::accent())).corner_radius(4).inner_margin(2).show(ui, |ui| {
               let err = match expr::eval(&text, if angle { Kind::Angle } else { Kind::Length }, &Env { vars: &vars, units }) {
                   Err(e) => Some(e),
                   // sizes can't be zero or negative (a negative radius would be stored as its size)
@@ -4163,8 +4175,9 @@ pub fn overlay(app: &mut App, ui: &Ui, painter: &egui::Painter, rect: egui::Rect
                 let ok = err.is_none();
                 let out = egui::TextEdit::singleline(&mut text).desired_width(90.0).text_color(if ok { theme::text() } else { theme::error_soft() }).show(ui);
                 let r = out.response;
-                if !r.has_focus() && !r.lost_focus() {
-                    // first frame: focus and select the current value so typing replaces it
+                // the first frame, and after a wheel step: select the whole value so typing replaces it
+                let reselect = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("dim-edit-reselect"))).unwrap_or(false);
+                if reselect || (!r.has_focus() && !r.lost_focus()) {
                     r.request_focus();
                     let mut st = out.state;
                     st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
@@ -4185,67 +4198,96 @@ pub fn overlay(app: &mut App, ui: &Ui, painter: &egui::Painter, rect: egui::Rect
                   ui.label(RichText::new(e).color(theme::error_soft()).size(11.0));
               }
             });
+            wheel = crate::value_step::wheel(ui, frame.response.rect);
         });
+        // the wheel over the box steps a plain number and applies it at once (one undo step per burst)
+        if let (Some((n, mods)), None) = (wheel, done) {
+            let st = crate::value_step::step(if angle { Kind::Angle } else { Kind::Length }, units, crate::value_step::Size::from_mods(mods));
+            if let Some(t) = crate::value_step::step_text(&text, n, st, if angle { Kind::Angle } else { Kind::Length }) {
+                let old = c.dim().map(|d| d.expr.clone()).unwrap_or_default();
+                let first = crate::value_step::burst_starts(painter.ctx(), egui::Id::new(("dim-wheel", i)));
+                if set_dim(app, i, old, t.clone(), first) {
+                    text = t;
+                }
+                painter.ctx().data_mut(|d| {
+                    d.insert_temp(pin, (pos, now));
+                    d.insert_temp(egui::Id::new("dim-edit-reselect"), true);
+                });
+            }
+        }
         match done {
             Some(true) => {
                 app.sketch.as_mut().unwrap().dim_edit = None;
                 let old = c.dim().map(|d| d.expr.clone()).unwrap_or_default();
                 let new = text.trim().to_string();
                 if new != old {
-                    let was_ok = app.sketch.as_ref().unwrap().status.error.is_none();
-                    // a value that gets put back is no edit: it keeps the redo steps
-                    let redo = app.sketch.as_ref().unwrap().redo.clone();
-                    app.sk_checkpoint();
-                    if let Some(d) = app.sk_mut().constraints.get_mut(i).and_then(|c| c.dim_mut()) {
-                        d.expr = new.clone();
-                    }
-                    // grow from the dimension's first point (it stays put), not about the middle
-                    let hold: Vec<Id> = {
-                        let (sk, _) = app.sk();
-                        match sk.constraints.get(i) {
-                            Some(Constraint::Length { l, .. }) => sk.curve(*l).map(|c| Sketch::curve_points(&c.geom)).and_then(|p| p.first().copied()).into_iter().collect(),
-                            Some(Constraint::Distance { a, .. }) | Some(Constraint::AxisDistance { a, .. }) => vec![*a],
-                            Some(Constraint::PointLineDistance { p, .. }) => vec![*p],
-                            // the inner circle stays, the outer one grows
-                            Some(Constraint::RadialDistance { a, .. }) => {
-                                let mut h = vec![*a];
-                                h.extend(sk.curve(*a).map(|c| Sketch::curve_points(&c.geom)).unwrap_or_default());
-                                h
-                            }
-                            _ => vec![],
-                        }
-                    };
-                    let fixed_already = app.sketch.as_ref().map(|s| hold.iter().all(|h| s.status.fixed_points.contains(h))).unwrap_or(false);
-                    if !hold.is_empty() && !fixed_already {
-                        app.solve_sketch(&hold);
-                    }
-                    app.after_sketch_edit();
-                    if was_ok && app.sketch.as_ref().unwrap().status.error.is_some() {
-                        // name (and highlight) what it conflicts with, then put the old value back
-                        let conflicts = {
-                            let (vars, _) = app.doc.var_values();
-                            let env = Env { vars: &vars, units: app.doc.units };
-                            app.sk().0.conflicts(&env, i)
-                        };
-                        if let Some(d) = app.sk_mut().constraints.get_mut(i).and_then(|c| c.dim_mut()) {
-                            d.expr = old;
-                        }
-                        app.sketch.as_mut().unwrap().undo.pop();
-                        app.sketch.as_mut().unwrap().redo = redo;
-                        app.after_sketch_edit();
-                        let msg = match describe_conflicts(app, &conflicts) {
-                            Some(what) => format!("{new} can't be met: it conflicts with {what} (highlighted)"),
-                            None => format!("{new} can't be met with the other constraints"),
-                        };
-                        app.sketch.as_mut().unwrap().conflicts = conflicts;
-                        app.flash(msg, ToastKind::Error);
-                    }
+                    set_dim(app, i, old, new, true);
                 }
             }
             Some(false) => app.sketch.as_mut().unwrap().dim_edit = None,
             None => app.sketch.as_mut().unwrap().dim_edit = Some((i, text)),
         }
     }
+}
+
+/// Set dimension `i` to `new` (it was `old`) and solve, growing from its first point. A value the
+/// other constraints can't meet is put back, with the conflicts named; false then. `checkpoint`:
+/// record an undo step first.
+fn set_dim(app: &mut App, i: usize, old: String, new: String, checkpoint: bool) -> bool {
+    let was_ok = app.sketch.as_ref().unwrap().status.error.is_none();
+    // a value that gets put back is no edit: it keeps the redo steps
+    let redo = app.sketch.as_ref().unwrap().redo.clone();
+    if checkpoint {
+        app.sk_checkpoint();
+    }
+    if let Some(d) = app.sk_mut().constraints.get_mut(i).and_then(|c| c.dim_mut()) {
+        d.expr = new.clone();
+    }
+    // grow from the dimension's first point (it stays put), not about the middle
+    let hold: Vec<Id> = {
+        let (sk, _) = app.sk();
+        match sk.constraints.get(i) {
+            Some(Constraint::Length { l, .. }) => sk.curve(*l).map(|c| Sketch::curve_points(&c.geom)).and_then(|p| p.first().copied()).into_iter().collect(),
+            Some(Constraint::Distance { a, .. }) | Some(Constraint::AxisDistance { a, .. }) => vec![*a],
+            Some(Constraint::PointLineDistance { p, .. }) => vec![*p],
+            // the inner circle stays, the outer one grows
+            Some(Constraint::RadialDistance { a, .. }) => {
+                let mut h = vec![*a];
+                h.extend(sk.curve(*a).map(|c| Sketch::curve_points(&c.geom)).unwrap_or_default());
+                h
+            }
+            _ => vec![],
+        }
+    };
+    let fixed_already = app.sketch.as_ref().map(|s| hold.iter().all(|h| s.status.fixed_points.contains(h))).unwrap_or(false);
+    if !hold.is_empty() && !fixed_already {
+        app.solve_sketch(&hold);
+    }
+    app.after_sketch_edit();
+    if was_ok && app.sketch.as_ref().unwrap().status.error.is_some() {
+        // name (and highlight) what it conflicts with, then put the old value back
+        let conflicts = {
+            let (vars, _) = app.doc.var_values();
+            let env = Env { vars: &vars, units: app.doc.units };
+            app.sk().0.conflicts(&env, i)
+        };
+        if let Some(d) = app.sk_mut().constraints.get_mut(i).and_then(|c| c.dim_mut()) {
+            d.expr = old;
+        }
+        if checkpoint {
+            app.sketch.as_mut().unwrap().undo.pop();
+            app.sketch.as_mut().unwrap().redo = redo;
+        }
+        app.after_sketch_edit();
+        let msg = match describe_conflicts(app, &conflicts) {
+            Some(what) => format!("{new} can't be met: it conflicts with {what} (highlighted)"),
+            None => format!("{new} can't be met with the other constraints"),
+        };
+        app.sketch.as_mut().unwrap().conflicts = conflicts;
+        app.flash(msg, ToastKind::Error);
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
