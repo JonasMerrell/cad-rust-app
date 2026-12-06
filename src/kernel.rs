@@ -1743,42 +1743,70 @@ impl<'a> Model<'a> {
     /// take the others with it.
     fn edge_op(&mut self, fid: FeatId, role: &str, refs: &[Ref], f: impl Fn(&Shape, &[Edge]) -> R<Shape>) -> R<()> {
         if refs.is_empty() {
-            return Err("select edges".into());
+            return Err("select edges or faces".into());
         }
-        let mut by_body: HashMap<usize, Vec<(usize, Edge)>> = HashMap::new();
+        // (place in the list, what to call it in errors, edge) per body
+        let mut by_body: HashMap<usize, Vec<(usize, String, Edge)>> = HashMap::new();
         let mut keys: HashMap<usize, u64> = HashMap::new();
         let mut missing = vec![];
         for (i, r) in refs.iter().enumerate() {
-            if !matches!(r, Ref::Edge { .. }) {
-                return Err("select edges".into());
-            }
-            match self.find_edge_ref(r) {
-                Ok((e, bi)) => {
-                    keys.insert(i, self.edge_key(r, bi, &e, i));
-                    by_body.entry(bi).or_default().push((i, e))
-                }
-                Err(e) => missing.push(format!("edge {}: {e}", i + 1)),
+            match r {
+                Ref::Edge { .. } => match self.find_edge_ref(r) {
+                    Ok((e, bi)) => {
+                        keys.insert(i, self.edge_key(r, bi, &e, i));
+                        by_body.entry(bi).or_default().push((i, format!("edge {}", i + 1), e))
+                    }
+                    Err(e) => missing.push(format!("edge {}: {e}", i + 1)),
+                },
+                // a face stands for all of its edges, found again at each rebuild
+                Ref::Face { .. } => match self.find_face_ref(r) {
+                    Ok((face, bi)) => {
+                        let list = by_body.entry(bi).or_default();
+                        for e in face_boundary_edges(&self.bodies[bi].shape, &face) {
+                            // an edge picked on its own as well is done once
+                            if list.iter().any(|(_, _, x)| occ::is_same(&Shape::from(x), &Shape::from(&e))) {
+                                continue;
+                            }
+                            list.push((i, format!("an edge of face {}", i + 1), e));
+                        }
+                    }
+                    Err(e) => missing.push(format!("face {}: {e}", i + 1)),
+                },
+                _ => return Err("select edges or faces".into()),
             }
         }
-        let mut bodies: Vec<(usize, Vec<(usize, Edge)>)> = by_body.into_iter().collect();
+        let mut bodies: Vec<(usize, Vec<(usize, String, Edge)>)> = by_body.into_iter().collect();
         bodies.sort_by_key(|b| b.0);
         for (bi, list) in bodies {
-            let es: Vec<Edge> = list.iter().map(|(_, e)| Edge::from_edge(&e.inner)).collect();
+            if list.is_empty() {
+                continue;
+            }
+            let es: Vec<Edge> = list.iter().map(|(_, _, e)| Edge::from_edge(&e.inner)).collect();
             match f(&self.bodies[bi].shape, &es) {
                 Ok(s) => {
+                    let keyed: Vec<(usize, u64, Edge)> = list
+                        .iter()
+                        .map(|(i, _, e)| {
+                            // a face's edges by their own stable names (their two faces), else the face's place
+                            let key = match &refs[*i] {
+                                Ref::Face { .. } => self.edge_key(&Ref::Edge { point: [0.0; 3], name: Default::default() }, bi, e, *i),
+                                _ => keys[i],
+                            };
+                            (*i, key, Edge::from_edge(&e.inner))
+                        })
+                        .collect();
                     let before = std::mem::replace(&mut self.bodies[bi].shape, s);
                     let after = dup(&self.bodies[bi].shape);
-                    let keyed: Vec<(usize, u64, Edge)> = list.iter().map(|(i, e)| (*i, keys[i], Edge::from_edge(&e.inner))).collect();
                     self.name_edge_faces(fid, role, &before, &after, &keyed);
                 }
                 Err(e) => {
                     // find the edges that fail on their own, to say which ones
                     let bad: Vec<String> = list
                         .iter()
-                        .filter(|(_, edge)| f(&self.bodies[bi].shape, std::slice::from_ref(edge)).is_err())
-                        .map(|(i, edge)| {
+                        .filter(|(_, _, edge)| f(&self.bodies[bi].shape, std::slice::from_ref(edge)).is_err())
+                        .map(|(_, what, edge)| {
                             let m = naming::edge_mid(edge);
-                            format!("edge {} near [{:.3}, {:.3}, {:.3}]", i + 1, m.x, m.y, m.z)
+                            format!("{what} near [{:.3}, {:.3}, {:.3}]", m.x, m.y, m.z)
                         })
                         .collect();
                     return Err(if bad.is_empty() { format!("{e} (each edge works alone; try fewer edges at once)") } else { format!("{e}; failing: {}", bad.join(", ")) });
@@ -1787,7 +1815,8 @@ impl<'a> Model<'a> {
         }
         if !missing.is_empty() {
             let done = refs.len() - missing.len();
-            return Err(format!("{} of {} edges could not be found and were left out ({} done): {}", missing.len(), refs.len(), done, missing.join("; ")));
+            let what = if refs.iter().any(|r| matches!(r, Ref::Face { .. })) { "edges and faces" } else { "edges" };
+            return Err(format!("{} of {} {what} could not be found and were left out ({} done): {}", missing.len(), refs.len(), done, missing.join("; ")));
         }
         Ok(())
     }
@@ -2691,6 +2720,19 @@ pub fn unique_faces(s: &Shape) -> Vec<Face> {
 
 pub fn unique_edges(s: &Shape) -> Vec<Edge> {
     explore(s, ffi::top_abs::TopAbs_ShapeEnum::TopAbs_EDGE).iter().map(|x| Edge::from_edge(ffi::topo_ds::TopoDS::Edge(x))).collect()
+}
+
+/// The edges around `face` of `body` that a fillet or chamfer can round: every edge of the face
+/// that another face meets (not the seam of a cylinder or cone).
+pub fn face_boundary_edges(body: &Shape, face: &Face) -> Vec<Edge> {
+    let own = unique_edges(&Shape::from(face));
+    let around = occ::edge_faces(body);
+    unique_edges(body)
+        .into_iter()
+        .zip(around)
+        .filter(|(e, fs)| fs.len() >= 2 && own.iter().any(|o| occ::is_same(&Shape::from(o), &Shape::from(e))))
+        .map(|(e, _)| e)
+        .collect()
 }
 
 /// Edges shared by two faces: leaves out seams of closed surfaces such as cylinders.
@@ -4893,6 +4935,55 @@ mod feature_option_tests {
                 *depth = size.to_string();
             }
         });
+    }
+
+    /// A face in a chamfer's list chamfers all of its edges, and still does after an upstream
+    /// edit moves the face; an edge picked as well is done once.
+    #[test]
+    fn chamfer_and_fillet_a_face() {
+        let mut doc = Document::default();
+        cube(&mut doc, 20.0);
+        let mut c = Op::new_default("chamfer").unwrap();
+        if let Op::Chamfer { edges, distance, .. } = &mut c {
+            edges.push(Ref::Face { point: [10.0, 10.0, 20.0], normal: [0.0, 0.0, 1.0], name: Default::default() });
+            edges.push(Ref::Edge { point: [10.0, 0.0, 20.0], name: Default::default() });
+            *distance = "2".into();
+        }
+        doc.insert("C".into(), c);
+        // the top square less a frustum from 20 x 20 to 16 x 16, 2 high
+        let frustum = 2.0 / 3.0 * (400.0 + 256.0 + 320.0);
+        let want = 800.0 - frustum;
+        let r = run(&doc);
+        let removed = 8000.0 - r.bodies[0].volume;
+        assert!((removed - want).abs() < 0.5, "removed {removed} want {want}");
+        // the cube made taller: the chamfer follows the top face up
+        doc.apply_ref_updates(&r.refs);
+        let e = doc.features.iter().find(|f| matches!(f.op, Op::Extrude { .. })).unwrap().id;
+        if let Some(Op::Extrude { depth, .. }) = doc.feature_mut(e).map(|f| &mut f.op) {
+            *depth = "30".into();
+        }
+        let r = run(&doc);
+        let removed = 12000.0 - r.bodies[0].volume;
+        assert!((removed - want).abs() < 0.5, "after the edit: removed {removed} want {want}");
+        assert!((r.bodies[0].bbox[1][2] - 30.0).abs() < 1e-6);
+        // a fillet of the bottom face: four edges rounded
+        let mut f = Op::new_default("fillet").unwrap();
+        if let Op::Fillet { edges, radius, .. } = &mut f {
+            edges.push(Ref::Face { point: [10.0, 10.0, 0.0], normal: [0.0, 0.0, -1.0], name: Default::default() });
+            *radius = "1".into();
+        }
+        doc.insert("F".into(), f);
+        let r2 = run(&doc);
+        assert!(r2.bodies[0].volume < r.bodies[0].volume - 1.0);
+    }
+
+    /// A cylinder's side face stands for its two circles, not its seam.
+    #[test]
+    fn face_edges_leave_out_seams() {
+        let cyl = Shape::cylinder_radius_height(5.0, 10.0);
+        let side = unique_faces(&cyl).into_iter().find(|f| !face_geom(f).planar).unwrap();
+        let es = face_boundary_edges(&cyl, &side);
+        assert_eq!(es.len(), 2);
     }
 
     #[test]
