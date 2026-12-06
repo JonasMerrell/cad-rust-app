@@ -39,7 +39,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     // hover + clicks; the section handles come first
     let pointer = resp.hover_pos();
-    let on_handles = app.sketch.is_none() && app.pencil.is_none() && crate::section_gizmo::input(app, ui, &resp, rect, crate::section_gizmo::studio_bounds(app));
+    // the edited feature's handles (extrude depth, chamfer distance, …) come before the section's
+    let on_handles = app.sketch.is_none()
+        && app.pencil.is_none()
+        && (crate::feature_handles::input(app, ui, &resp, rect) || crate::section_gizmo::input(app, ui, &resp, rect, crate::section_gizmo::studio_bounds(app)));
     if on_handles {
         if app.hover.is_some() {
             app.hover = None;
@@ -110,6 +113,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         model_overlay(app, &painter, rect);
         if !crate::notes::capturing(app) {
             crate::section_gizmo::paint(app, ui, &painter, rect, crate::section_gizmo::studio_bounds(app));
+            crate::feature_handles::paint(app, ui, &painter, rect);
         }
         if app.measure.is_none() {
             crate::notes::paint(app, ui, &painter, rect);
