@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "rcad"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "arboard",
  "base64",
