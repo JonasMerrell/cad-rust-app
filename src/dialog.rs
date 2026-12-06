@@ -15,6 +15,8 @@ enum Accept {
     Planar,
     Axis,
     Edges,
+    /// edges, or faces standing for all their edges (fillet, chamfer)
+    EdgesOrFaces,
     Faces,
     Face,
     Points,
@@ -32,6 +34,7 @@ impl Accept {
             Accept::Planar => r.is_planar(),
             Accept::Axis => matches!(r, Ref::Axis { .. } | Ref::SketchCurve { .. } | Ref::Edge { .. } | Ref::OriginPlane { .. } | Ref::FeaturePlane { .. } | Ref::Face { .. }),
             Accept::Edges => matches!(r, Ref::Edge { .. }),
+            Accept::EdgesOrFaces => matches!(r, Ref::Edge { .. } | Ref::Face { .. }),
             Accept::Faces | Accept::Face => matches!(r, Ref::Face { .. }),
             Accept::Points => matches!(r, Ref::SketchPoint { .. } | Ref::Vertex { .. }),
             Accept::Bodies => matches!(r, Ref::Body { .. } | Ref::Face { .. } | Ref::Edge { .. }),
@@ -47,6 +50,7 @@ impl Accept {
             Accept::Planar => "a plane or planar face",
             Accept::Axis => "a line or straight edge",
             Accept::Edges => "edges",
+            Accept::EdgesOrFaces => "edges or faces",
             Accept::Faces | Accept::Face => "faces",
             Accept::Points => "sketch points",
             Accept::Bodies => "bodies (or a face of each)",
@@ -86,7 +90,7 @@ fn sel_fields(op: &mut Op) -> Vec<(&'static str, Accept, Slot<'_>)> {
         Op::Revolve { profiles, axis, .. } => vec![("Profiles", Profiles, Slot::Many(profiles)), ("Axis", Axis, Slot::One(axis))],
         Op::Sweep { profiles, path, .. } => vec![("Profiles", Profiles, Slot::Many(profiles)), ("Path", Path, Slot::Many(path))],
         Op::Loft { profiles, .. } => vec![("Profiles", Profiles, Slot::Many(profiles))],
-        Op::Fillet { edges, .. } | Op::Chamfer { edges, .. } => vec![("Edges", Edges, Slot::Many(edges))],
+        Op::Fillet { edges, .. } | Op::Chamfer { edges, .. } => vec![("Edges or faces", EdgesOrFaces, Slot::Many(edges))],
         Op::Custom { refs, select, .. } => match select.as_str() {
             "points" => vec![("Points", Points, Slot::Many(refs))],
             "faces" => vec![("Faces", Faces, Slot::Many(refs))],
@@ -845,7 +849,7 @@ thread_local! {
 fn hint_for(kind: &str) -> String {
     match kind {
         "extrude" | "revolve" | "sweep" | "loft" => "Click sketch regions or faces in the viewport".into(),
-        "fillet" | "chamfer" => "Click model edges".into(),
+        "fillet" | "chamfer" => "Click model edges, or faces for all their edges".into(),
         "hole" => "Click sketch points where holes go".into(),
         _ => format!("{} options", kind_label(kind)),
     }

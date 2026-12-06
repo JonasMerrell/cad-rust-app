@@ -48,6 +48,10 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   items connect without extra constraints.
 - Coplanar faces and collinear edges are merged after each operation, and
   fillet/chamfer errors name the edges that failed.
+- Fillet and chamfer `edges` take face refs as well as edge refs: a face stands
+  for all of its edges (not a cylinder's seam), found again at each rebuild, so
+  `{"kind": "face", "point": [30, 20, 10], "normal": [0, 0, 1]}` chamfers the
+  whole top outline and still does after the sketch changes.
 - Arguments are checked against each tool's schema (`tools/list`): an unknown
   argument, feature param, sketch item key or constraint key, a value outside
   a fixed set (views, formats, kinds), a sketch id that doesn't exist or a
