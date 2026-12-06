@@ -1166,6 +1166,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+A", "Select every part"),
             ("Enter / Esc", "Accept / cancel a feature; Esc clears the selection"),
             ("Wheel on a value", "Step it by 1 mm or 1° (Shift 0.1, Ctrl 10 mm or 15°); the model follows"),
+            ("Drag a handle", "Extrude depth, chamfer distance, fillet radius, revolve angle while editing; snaps like the wheel"),
         ],
     ),
     (
