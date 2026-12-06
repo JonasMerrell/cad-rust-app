@@ -303,7 +303,12 @@ fn detail_simulation_measures_what_is_left() {
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {}, "path": "hd.png"}},
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"box": {"min": [0, 0, -12], "max": [6, 6, 0]}, "colour": "operation"}}},
             {"tool": "simulate_cam", "args": {"cam": 0, "detail": {"cel": 0.1}}},
-            {"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"range": 0.01}, "path": "hd.html"}}
+            {"tool": "export_cam_simulation", "args": {"cam": 0, "detail": {"range": 0.01}, "path": "hd.html"}},
+            {"tool": "export_gcode", "args": {"cam": 0, "path": "hd.nc", "allow_problems": true}},
+            {"tool": "verify_gcode", "args": {"cam": 0, "path": "hd.nc", "detail": {}, "picture": "hd-gcode.png"}},
+            {"tool": "create_cam", "args": {"name": "Op 2", "follows": "Manufacture 1", "orient": "bottom"}},
+            {"tool": "cam_op", "args": {"cam": 1, "kind": "contour", "tool": 1}},
+            {"tool": "export_cam_simulation", "args": {"cam": 1, "detail": {}, "path": "hd2.html"}}
         ])
         .to_string(),
     )
@@ -333,6 +338,24 @@ fn detail_simulation_measures_what_is_left() {
     assert!(html.contains("window.HD = ") && html.contains("\"range\":0.01") && html.contains("most_stock_left") && !html.contains("/*__DATA__*/"));
     // with the moves to play back
     assert!(html.contains("\"play\":{") && html.contains("\"earlier\":false"), "no playback in the page");
+    // the posted program (its corners as arcs) read back at micrometres leaves the same
+    let prog = &out[11]["result"];
+    assert_eq!(prog["from_program"].as_array().map(|a| a.len()), Some(1), "{prog}");
+    assert!((prog["most_stock_left"]["um"].as_f64().unwrap() - 250.0).abs() < 1.0, "{prog}");
+    for f in prog["faces"].as_array().unwrap().iter().filter(|f| f["normal"][2].as_f64().unwrap().abs() < 0.1) {
+        assert!(f["max_um"].as_f64().unwrap() < 1.5 && f["min_um"].as_f64().unwrap() > -1.5, "{f}");
+    }
+    assert!(dir.join("hd-gcode.png").exists());
+    // the page of a setup that follows another plays the whole job: op 1 from the stock, then op 2 from what it left
+    assert!(out[14]["result"]["exported"].is_string(), "{}", out[14]);
+    let html = std::fs::read_to_string(dir.join("hd2.html")).unwrap();
+    let data = html.split("window.HD = ").nth(1).and_then(|t| t.split("; window.BLOB64").next()).unwrap();
+    let play: Value = serde_json::from_str::<Value>(data).unwrap()["play"].clone();
+    let setups = play["setups"].as_array().unwrap();
+    assert_eq!(setups.len(), 2, "{play}");
+    assert_eq!((setups[0]["earlier"].as_bool(), setups[1]["earlier"].as_bool()), (Some(false), Some(true)));
+    assert!(setups.iter().all(|s| s["n"].as_u64().unwrap() > 0));
+    assert_eq!(play["n"].as_u64(), Some(setups[0]["n"].as_u64().unwrap() + setups[1]["n"].as_u64().unwrap()));
 }
 
 /// A Rhai script builds a feature tree, not baked solids: the saved document has the variables,

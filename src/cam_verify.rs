@@ -118,6 +118,16 @@ pub fn parse(text: &str, cam: &Cam, origin: DVec3, safe: f64) -> Result<Vec<Tool
 /// `parse`, and the line (from 1) each move was read from, the moves of all toolpaths in order: a simulation of
 /// them has a problem at move `step` on line `lines[step]`.
 pub fn parse_lines(text: &str, cam: &Cam, origin: DVec3, safe: f64) -> Result<(Vec<Toolpath>, Vec<usize>), String> {
+    parse_with(text, cam, origin, safe, None)
+}
+
+/// `parse`, with each arc cut into lines no further than `sag` mm from it (the high-detail simulation reads
+/// the program at micrometres; `parse` steps arcs 0.1 mm along).
+pub fn parse_fine(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: f64) -> Result<Vec<Toolpath>, String> {
+    parse_with(text, cam, origin, safe, Some(sag)).map(|r| r.0)
+}
+
+fn parse_with(text: &str, cam: &Cam, origin: DVec3, safe: f64, sag: Option<f64>) -> Result<(Vec<Toolpath>, Vec<usize>), String> {
     let mut paths: Vec<Toolpath> = vec![];
     let mut lines: Vec<Vec<usize>> = vec![];
     let mut pos = DVec3::new(0.0, 0.0, safe - origin.z);
@@ -245,7 +255,12 @@ pub fn parse_lines(text: &str, cam: &Cam, origin: DVec3, safe: f64) -> Result<(V
                 }
                 // a full circle when it ends where it starts
                 let sweep = a1 - a0;
-                let steps = ((sweep.abs() * r) / 0.1).ceil().max(((sweep.abs()) / 0.1).ceil()).max(1.0) as usize;
+                let steps = match sag {
+                    // the angle whose chord stays within sag of the arc
+                    Some(e) if r > e => (sweep.abs() / (2.0 * (1.0 - e / r).acos())).ceil().max(1.0) as usize,
+                    Some(_) => 1,
+                    None => ((sweep.abs() * r) / 0.1).ceil().max(((sweep.abs()) / 0.1).ceil()).max(1.0) as usize,
+                };
                 for s in 1..=steps {
                     let u = s as f64 / steps as f64;
                     let a = a0 + sweep * u;

@@ -584,7 +584,7 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         }
         ("cam_op", "points") => arr(xy("[x, y]"), "explicit hole positions, work coordinates"),
         ("cam_op", "edges") => arr(xyz("[x, y, z]"), "deburr: points on the edges to do"),
-        ("simulate_cam" | "export_cam_simulation", "detail") => obj(
+        ("simulate_cam" | "export_cam_simulation" | "verify_gcode", "detail") => obj(
             json!({
                 "box": json!({"type": "object", "description": "the region to look at closely, in this setup's work coordinates (default the whole stock)", "properties": {"min": xyz("corner"), "max": xyz("opposite corner")}, "required": ["min", "max"], "additionalProperties": false}),
                 "cell": json!({"type": "number", "minimum": 0.001, "description": "grid spacing in mm (default chosen for about 3 million triangles over the box: ~0.15 mm for a whole 80 mm part, ~0.01 mm for a 5 mm box)"}),
@@ -687,6 +687,8 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
         ("insert_standard_part", "length") => json!({"type": "number", "exclusiveMinimum": 0, "description": "length, mm, for screws, pins, shafts, motors and extrusions"}),
         ("export_setup_sheet", "path") => out_path("the .html setup sheet"),
         ("export_cam_simulation" | "export_simulation_web", "path") => out_path("the .html page"),
+        ("verify_gcode", "picture") => out_path("with detail: save a PNG of the high-detail result here (coloured by detail.colour)"),
+        ("verify_gcode", "page") => out_path("with detail: save the high-detail web page here (.html)"),
         ("export_cam_simulation", "resolution") => json!({"type": "integer", "minimum": 50, "maximum": 2000, "description": "cells along the longer stock side (default 500)"}),
         ("export_gcode", "path") => out_path("the G-code file"),
         ("export_gcode", "allow_problems") => t("boolean", "write the program even though its simulation finds problems, as <name>.UNSAFE.<ext> with an UNSAFE header (never to run)"),

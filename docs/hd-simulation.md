@@ -40,13 +40,18 @@ the surface), *Deviation* (blue left on, red cut in, with a slider for the µm a
 (with a key). Tapping a spot reads its deviation in µm, the operation that cut it and where it is in work
 coordinates. Double-clicking orbits round that spot. The summary panel shows the largest cut-in and the most
 stock left, the share of the design within 10 and 50 µm, and the faces worst first; tapping one of them goes
-there. *Playback* (the page opens on it) shows the setup's cuts happening: the moves are swept again in the browser,
+there. *Playback* (the page opens on it) shows the whole job's cuts happening, every setup of the chain one after
+the other: the moves are swept again in the browser,
 on the GPU (WebGL2), in order, into a height map over the box (1024, 2048 or 4096 pixels along its longer side:
 50 µm on a 100 mm part, 8 µm in a 16 mm box at 2048). Each move draws its footprint and every pixel takes the
 lowest its cutter's surface reaches there over the whole move, with the same envelope as the simulation, so
 the scallops, steps and rounds come out as they are cut. The colour target keeps which move cut each pixel, for
 the operation colours and the last moments' cuts, which glow orange. The map starts from the stock the setup
-gets: the stock box, or the top of what the setups before left, worked out by the simulation. Playing on runs
+gets: the stock box for the first, and for each one after it the top of what the setups before left, worked out
+by the simulation. When a setup ends the next one starts on its own map, turned over as it is clamped, in the
+same place on the screen; the time line runs through all of them (a gap between setups) and says which setup is
+playing. Only the setup on show keeps its map, so 4096 (and 8192, where the graphics card takes it) stay usable
+on long jobs. Playing on runs
 only the moves since the last frame; going back starts again from the stock. The tool's cutting end moves with
 it, and the time line shows the operations, the time and the move. Playback is as the spindle sees the setup (a
 height map), so it doesn't show undercuts, which the result does. The data is gzipped inside the page and unpacked by the browser (`DecompressionStream`), and three.js
@@ -69,7 +74,38 @@ The card at the right has:
   coordinates.
 - The largest cut-in, the most stock left, the share of the design within 10 and 50 µm, and the worst faces;
   clicking one goes there and marks it.
+- *Play* writes that page to a temporary file and opens it in the browser on its playback: every setup of
+  the chain cut one after the other, swept at micrometres on the graphics card.
 - *Save as web page…* writes the page described above, with the colouring and range picked.
+
+## The posted program
+
+`verify_gcode` with `detail` runs the same simulation on a program as it was posted (or edited since),
+instead of on the toolpaths the setup makes now. Its moves are read back with each arc (G2/G3) cut into
+lines within 0.2 µm of it, so the post's arc fitting and its rounding to the micrometre show. A job's program
+(several stations) is split at its station switches, and every setup of the chain that the program runs is
+read from it. The setups before that aren't in the program are swept from their toolpaths. `from_program` in
+the result lists which setups came from the program. `picture` saves the PNG and `page` saves the web page.
+The stamp isn't checked here (`stamp_clean` only says what it says); `verify_gcode` without `detail` makes that
+check.
+
+```json
+{"tool": "verify_gcode", "args": {"cam": 0, "path": "op1.nc", "detail": {}, "picture": "op1-posted.png"}}
+{"tool": "verify_gcode", "args": {"cam": 1, "path": "car-job.nc", "detail": {"box": {"min": [-8, -30, 4], "max": [8, -14, 12]}}, "page": "roof-posted.html"}}
+```
+
+On the bench jobs the posted programs leave what their toolpaths leave, to within a micrometre or so:
+
+| job | from the toolpaths | from the posted program |
+|---|---|---|
+| Eclipse car op 1 (rcnc post, arcs) | 19 437 moves, largest cut-in 1.0 µm, 43.3 % within 10 µm, 2.6 s | 71 634 moves, 0.5 µm, 41.8 %, 3.2 s |
+| Eclipse car op 1 + op 2, both from the job's program | largest cut-in 2.4 µm, 85.3 % within 10 µm | 145 791 moves, 3.3 µm, 84.3 %, 4.6 s |
+| 30 × 20 part, LinuxCNC post | largest cut-in 1.7 µm, 60.1 % within 10 µm | 22 683 moves, 2.0 µm, 60.1 %, 2.3 s |
+| its pocket corner, 5 mm box | 2.1 µm | 2.4 µm |
+
+What a machine adds on top isn't simulated: its path blending (LinuxCNC's `G64 P0.01` in the program's
+header lets it round corners by up to 10 µm, and the rcnc post's `G64` without P blends as the controller
+chooses), servo following error, and the tool's runout and deflection.
 
 ## How it works
 
@@ -119,6 +155,14 @@ netdash, 12 threads of a Xeon E5-2650L v3 (shared with other jobs), CPU only:
 
 The envelope, the part that grows with the number of moves, is under a tenth to a third of the time. The
 surface, which grows with the number of triangles, is most of it.
+
+A GPU envelope in rCAD itself (the browser page already sweeps on the GPU for playback) wasn't built: the
+envelope is a tenth to a third of the time, so even a free one would save well under a second on these jobs.
+The time is in drawing the surface and measuring it against the design.
+
+Every setup is a 3-axis or 3+2 setup: a tool axis fixed for the whole setup. 4- and 5-axis moves (a rotary
+axis turning during a cut) aren't swept; the grids are per spindle direction, so a rotary job would need the
+envelope along a moving axis.
 
 ## What it found
 
