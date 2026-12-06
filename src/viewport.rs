@@ -39,7 +39,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     // hover + clicks; the section handles come first
     let pointer = resp.hover_pos();
-    let on_handles = app.sketch.is_none() && app.pencil.is_none() && crate::section_gizmo::input(app, ui, &resp, rect, crate::section_gizmo::studio_bounds(app));
+    // the edited feature's handles (extrude depth, chamfer distance, …) come before the section's
+    let on_handles = app.sketch.is_none()
+        && app.pencil.is_none()
+        && (crate::feature_handles::input(app, ui, &resp, rect) || crate::section_gizmo::input(app, ui, &resp, rect, crate::section_gizmo::studio_bounds(app)));
     if on_handles {
         if app.hover.is_some() {
             app.hover = None;
@@ -110,6 +113,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         model_overlay(app, &painter, rect);
         if !crate::notes::capturing(app) {
             crate::section_gizmo::paint(app, ui, &painter, rect, crate::section_gizmo::studio_bounds(app));
+            crate::feature_handles::paint(app, ui, &painter, rect);
         }
         if app.measure.is_none() {
             crate::notes::paint(app, ui, &painter, rect);
@@ -188,8 +192,9 @@ pub fn navigate(app: &mut App, ui: &Ui, resp: &egui::Response, free_drag: bool) 
         }
     }
     let (pos, scroll, pinch) = ui.input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta.y, i.zoom_delta()));
-    // the feature dialog floats over the viewport; scrolling its lists must not zoom
-    let over_dialog = |p: Pos2| ui.ctx().layer_id_at(p).map(|l| l.id) == Some(egui::Id::new("feature-dialog"));
+    // the feature dialog and the sketch's dimension box float over the viewport; scrolling their
+    // lists or stepping their values with the wheel must not zoom
+    let over_dialog = |p: Pos2| ui.ctx().layer_id_at(p).map(|l| l.id).is_some_and(|id| id == egui::Id::new("feature-dialog") || id == egui::Id::new("dim-edit"));
     if let Some(p) = pos {
         if rect.contains(p) && !over_dialog(p) {
             let local = Vec2::new(p.x - rect.min.x, p.y - rect.min.y);

@@ -260,6 +260,8 @@ the document, so a conversation can continue on another computer or on the phone
 | Orbit / pan / zoom | right-drag / middle-drag or Shift+right-drag / wheel at the cursor |
 | Start a feature | Shift+S sketch, Shift+E extrude, Shift+R revolve, Shift+F fillet, Shift+H hole |
 | Views | 0–3, F to fit; Shift+K hides sketches, Shift+P reference geometry |
+| Values | the wheel over a value box (feature dialog, sketch dimension) steps it by 1 mm or 1°, Shift 0.1, Ctrl 10 mm or 15°, and the model follows |
+| Handles | while editing an extrude, chamfer, fillet or revolve, drag the handle in the viewport to change its depth, distance, radius or angle (snaps 1 mm / 1°, Shift 0.1, Ctrl 10 mm / 15°) |
 | General | M measure, T notes, P pencil, S command search, Ctrl+L assistant, Ctrl+Z / Ctrl+Shift+Z undo/redo, Ctrl+S save |
 | Sketch tools | L line, R rectangle, C circle, A arc, P point, D dimension, K trim, O offset, U project, Q construction, G grid snap, N normal-to |
 | Sketch constraints | with a selection, I/H/V/T/E/M/X; Enter finishes, Esc steps back |

@@ -110,6 +110,10 @@ pub struct Dialog {
     pub is_new: bool,
     /// Document before the dialog opened, restored on cancel.
     pub before: Document,
+    /// Undo steps inside the dialog (a wheel burst or a handle drag on a value), newest last;
+    /// the dialog as a whole is one step of the document's undo list.
+    pub steps: Vec<Document>,
+    pub steps_redo: Vec<Document>,
     /// Which selection field viewport clicks go to.
     pub active_field: usize,
     /// The selection-list row under the pointer, highlighted in the viewport.
@@ -418,6 +422,9 @@ impl App {
             self.ws_undo_step(false);
             return;
         }
+        if self.dialog_undo(false) {
+            return;
+        }
         if let crate::workspace::Tab::Cam(_) = self.tab {
             return crate::cam_ui::undo(self);
         }
@@ -456,6 +463,9 @@ impl App {
         self.refresh_hash();
         if self.ws_latest(true) {
             self.ws_undo_step(true);
+            return;
+        }
+        if self.dialog_undo(true) {
             return;
         }
         if let crate::workspace::Tab::Cam(_) = self.tab {
@@ -639,7 +649,7 @@ impl App {
         let name = self.doc.next_name(kind);
         let id = self.doc.insert(name, op);
         self.picks.clear();
-        self.dialog = Some(Dialog { feature: id, is_new: true, before, active_field: 0, hover_row: None });
+        self.dialog = Some(Dialog { feature: id, is_new: true, before, active_field: 0, hover_row: None, steps: vec![], steps_redo: vec![] });
         self.changed();
     }
 
@@ -658,8 +668,35 @@ impl App {
         let before = self.doc.clone();
         self.checkpoint();
         self.picks.clear();
-        self.dialog = Some(Dialog { feature: id, is_new: false, before, active_field: 0, hover_row: None });
+        self.dialog = Some(Dialog { feature: id, is_new: false, before, active_field: 0, hover_row: None, steps: vec![], steps_redo: vec![] });
         self.scene_dirty = true;
+    }
+
+    /// Record an undo step inside the open feature dialog (before a wheel burst or handle drag).
+    pub fn dialog_step(&mut self) {
+        let snap = self.doc.clone();
+        if let Some(d) = &mut self.dialog {
+            d.steps.push(snap);
+            d.steps_redo.clear();
+        }
+    }
+
+    /// Undo (or redo) a step made inside the open feature dialog; the dialog stays open.
+    fn dialog_undo(&mut self, redo: bool) -> bool {
+        if !matches!(self.tab, crate::workspace::Tab::Studio(_)) || self.sketch.is_some() {
+            return false;
+        }
+        let Some(d) = &mut self.dialog else { return false };
+        let Some(mut prev) = (if redo { d.steps_redo.pop() } else { d.steps.pop() }) else { return false };
+        prev.view = self.doc.view;
+        let cur = std::mem::replace(&mut self.doc, prev);
+        if redo {
+            d.steps.push(cur);
+        } else {
+            d.steps_redo.push(cur);
+        }
+        self.changed();
+        true
     }
 
     pub fn dialog_ok(&mut self) {

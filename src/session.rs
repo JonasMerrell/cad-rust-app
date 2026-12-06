@@ -1165,6 +1165,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Shift+P", "Hide / show reference geometry (origin, planes, helices)"),
             ("Ctrl+A", "Select every part"),
             ("Enter / Esc", "Accept / cancel a feature; Esc clears the selection"),
+            ("Wheel on a value", "Step it by 1 mm or 1° (Shift 0.1, Ctrl 10 mm or 15°); the model follows"),
+            ("Drag a handle", "Extrude depth, chamfer distance, fillet radius, revolve angle while editing; snaps like the wheel"),
         ],
     ),
     (
@@ -1178,6 +1180,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "Finish the sketch"),
             ("Shift+E", "Finish and extrude"),
             ("Del", "Delete the selection"),
+            ("Wheel on a dimension box", "Step the value (Shift fine, Ctrl coarse)"),
         ],
     ),
     ("Assembly", &[("Ctrl+A", "Select every instance"), ("I", "Isolate the selected instances"), ("H", "Hide or show the selected instances"), ("Shift+H", "Show all instances"), ("Double-click", "Open the part in its Part Studio"), ("Del", "Delete the selection"), ("F, 0–3", "Fit, standard views")]),
