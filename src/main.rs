@@ -130,6 +130,7 @@ mod serve;
 mod session;
 mod sketcher;
 mod stdparts;
+mod stock_parts;
 mod stock_size;
 mod gsim;
 mod stdparts_ui;
