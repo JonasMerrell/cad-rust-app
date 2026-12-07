@@ -1009,6 +1009,73 @@ fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
     x
 }
 
+/// Each part's share of a mode's strain energy in the elements (`mesh.body` numbering; ties and springs left
+/// out). A mode whose energy sits in steel has steel's loss factor and rings; one shared with a lossy part dies
+/// away fast.
+#[allow(dead_code)] // used by the Python bindings (python/src/fea.rs)
+pub fn strain_shares(p: &Problem, shape: &[f64], parts: usize) -> Result<Vec<f64>, String> {
+    let mesh = p.mesh;
+    let mut e = vec![0.0; parts.max(1)];
+    for (ei, t) in mesh.tets.iter().enumerate() {
+        let Some((ke, _)) = stiffness_of(&coords(mesh, t), p.mat_of(ei)) else {
+            return Err("The mesh has an inverted element".into());
+        };
+        let u: Vec<f64> = (0..30).map(|k| shape[3 * t[k / 3] as usize + k % 3]).collect();
+        let mut acc = 0.0;
+        for i in 0..30 {
+            let ki = &ke[i];
+            acc += u[i] * (0..30).map(|j| ki[j] * u[j]).sum::<f64>();
+        }
+        let b = mesh.body.get(ei).map(|b| *b as usize).unwrap_or(0).min(e.len() - 1);
+        e[b] += acc;
+    }
+    let tot: f64 = e.iter().sum::<f64>().max(1e-300);
+    Ok(e.into_iter().map(|x| x / tot).collect())
+}
+
+/// Steady response to harmonic forces by modal superposition: for each force vector and frequency (Hz), the
+/// complex displacement (re, im per axis) of a weighted node group (weights summing to 1). Each mode is damped
+/// by its loss factor (structural damping, stiffness λ(1 + iη)). The modes left out add their static share,
+/// `statics` (the static displacements under the same forces) minus what the kept modes give at 0 Hz
+/// undamped, so at 0 Hz the response is the static deflection (lagging it by about the loss factor, as
+/// structural damping does at any frequency) and it stays close below the highest kept mode.
+#[allow(dead_code)] // used by the Python bindings (python/src/fea.rs)
+pub fn frf(modes: &[Mode], statics: &[Vec<f64>], forces: &[Vec<f64>], probe: &[(u32, f64)], freqs: &[f64]) -> Vec<Vec<[(f64, f64); 3]>> {
+    let at = |v: &[f64], c: usize| probe.iter().map(|&(n, w)| w * v[3 * n as usize + c]).sum::<f64>();
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let tau = std::f64::consts::TAU;
+    let mut out = vec![];
+    for (f, us) in forces.iter().zip(statics) {
+        // modal force, shape at the probe and eigenvalue of each mode
+        let m: Vec<(f64, [f64; 3], f64, f64)> = modes
+            .iter()
+            .filter(|md| !md.rigid && md.freq > 1e-3)
+            .map(|md| (dot(&md.shape, f), [at(&md.shape, 0), at(&md.shape, 1), at(&md.shape, 2)], (tau * md.freq).powi(2), md.loss))
+            .collect();
+        let resid: [f64; 3] = std::array::from_fn(|c| at(us, c) - m.iter().map(|(q, s, lam, _)| s[c] * q / lam).sum::<f64>());
+        let mut rows = vec![];
+        for &hz in freqs {
+            let w2 = (tau * hz).powi(2);
+            let mut r = [(0.0, 0.0); 3];
+            for (q, s, lam, eta) in &m {
+                // q / (λ(1 + iη) − ω²) = q (a − ib) / (a² + b²), a = λ − ω², b = λη
+                let (a, b) = (lam - w2, lam * eta);
+                let d = a * a + b * b;
+                for c in 0..3 {
+                    r[c].0 += s[c] * q * a / d;
+                    r[c].1 -= s[c] * q * b / d;
+                }
+            }
+            for c in 0..3 {
+                r[c].0 += resid[c];
+            }
+            rows.push(r);
+        }
+        out.push(rows);
+    }
+    out
+}
+
 /// Lanczos with full reorthogonalisation in the M inner product on (K − σM)⁻¹M, kept M-orthogonal to the
 /// M-orthonormal vectors `deflate` (rigid-body modes). Returns the `count` largest Ritz values θ
 /// (λ = σ + 1/θ), their M-normalised vectors and whether they converged.

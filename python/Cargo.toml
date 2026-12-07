@@ -10,7 +10,8 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.27", features = ["extension-module", "abi3-py310", "num-complex"] }
+num-complex = "0.4"
 cxx = "1.0.205"
 rayon = "1.12"
 glam = "0.34.1"
