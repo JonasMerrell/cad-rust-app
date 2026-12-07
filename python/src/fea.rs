@@ -75,11 +75,12 @@ impl FeModel {
         FeModel { bodies: vec![], mesh: None, ties: vec![], patches: vec![], fixes: vec![], springs: vec![], masses: vec![], results: vec![], modes: vec![] }
     }
 
-    /// Add a part: its solid, Young's modulus (MPa), Poisson's ratio, density (g/cm³) and element size (mm).
+    /// Add a part: its solid, Young's modulus (MPa), Poisson's ratio, density (g/cm³) and element size (mm),
+    /// and its loss factor `eta` (structural damping: steel about 0.0005-0.001, epoxy granite 0.01-0.03).
     /// Returns its number.
-    #[pyo3(signature = (shape, e, nu, rho, size, name=String::new(), deflection=None))]
+    #[pyo3(signature = (shape, e, nu, rho, size, name=String::new(), deflection=None, eta=0.0))]
     #[allow(clippy::too_many_arguments)]
-    fn add_body(&mut self, shape: PyRef<Shape>, e: f64, nu: f64, rho: f64, size: f64, name: String, deflection: Option<f64>) -> PyResult<usize> {
+    fn add_body(&mut self, shape: PyRef<Shape>, e: f64, nu: f64, rho: f64, size: f64, name: String, deflection: Option<f64>, eta: f64) -> PyResult<usize> {
         let d = deflection.unwrap_or((size * 0.02).clamp(0.01, 0.1));
         let v = opencascade_sys::extra::ex_triangulate(shape.s(), d, 0.2, false);
         if v.len() < 2 {
@@ -90,7 +91,7 @@ impl FeModel {
         let idx = &v[2 + 3 * nv..2 + 3 * nv + 3 * nt];
         let tris = idx.chunks_exact(3).map(|c| [pts[c[0] as usize], pts[c[1] as usize], pts[c[2] as usize]]).collect();
         let faces = v[2 + 3 * nv + 3 * nt..].iter().map(|x| *x as u32).collect();
-        self.bodies.push(Body { name, tris, faces, mat: Elastic::iso(e, nu, rho * 1e-9, 0.0, 0.0), size });
+        self.bodies.push(Body { name, tris, faces, mat: Elastic::iso(e, nu, rho * 1e-9, 0.0, eta), size });
         self.mesh = None;
         Ok(self.bodies.len() - 1)
     }
@@ -306,6 +307,51 @@ impl FeModel {
         let f = modes.iter().map(|m| m.freq).collect();
         self.modes = modes;
         Ok(f)
+    }
+
+    /// Each mode's loss factor: the parts' loss factors weighted by where the mode stores its strain energy.
+    fn mode_losses(&self) -> Vec<f64> {
+        self.modes.iter().map(|m| m.loss).collect()
+    }
+
+    /// Each part's share of a mode's strain energy (ties and springs left out).
+    fn strain_shares(&self, py: Python<'_>, mode: usize) -> PyResult<Vec<f64>> {
+        let mesh = self.mesh_ref()?;
+        let m = self.modes.get(mode).ok_or_else(|| PyValueError::new_err(format!("no mode {mode}: run modal first")))?;
+        let p = self.problem(mesh, vec![]);
+        let n = self.bodies.len();
+        py.detach(|| fea_solve::strain_shares(&p, &m.shape, n)).map_err(err)
+    }
+
+    /// Frequency response: for each load case (as in `solve`) the steady complex displacement of `probe` (a
+    /// patch's average, mm per the case's forces) at each frequency (Hz), by superposing the lowest `count`
+    /// modes, each damped by its loss factor, plus the static share of the rest. Returns
+    /// [case][frequency] = (ux, uy, uz) as complex numbers. Keep `count` modes well above the highest frequency.
+    #[pyo3(signature = (cases, probe, freqs, count=30))]
+    fn frf(&mut self, py: Python<'_>, cases: Vec<Vec<(usize, (f64, f64, f64))>>, probe: usize, freqs: Vec<f64>, count: usize)
+           -> PyResult<Vec<Vec<(num_complex::Complex64, num_complex::Complex64, num_complex::Complex64)>>> {
+        self.solve(py, cases.clone())?;
+        if self.modes.len() < count {
+            self.modal(py, count)?;
+        }
+        let mesh = self.mesh_ref()?;
+        let nn = mesh.nodes.len();
+        let mut forces = vec![];
+        for case in &cases {
+            let mut f = vec![0.0; 3 * nn];
+            for (pi, (fx, fy, fz)) in case {
+                for &(n, w) in &self.patch_ref(*pi)?.nodes {
+                    f[3 * n as usize] += fx * w;
+                    f[3 * n as usize + 1] += fy * w;
+                    f[3 * n as usize + 2] += fz * w;
+                }
+            }
+            forces.push(f);
+        }
+        let pr = self.patch_ref(probe)?.nodes.clone();
+        let r = fea_solve::frf(&self.modes, &self.results, &forces, &pr, &freqs);
+        let c = |v: (f64, f64)| num_complex::Complex64::new(v.0, v.1);
+        Ok(r.into_iter().map(|rows| rows.into_iter().map(|x| (c(x[0]), c(x[1]), c(x[2]))).collect()).collect())
     }
 
     /// Each part's share of a mode's kinetic energy (consistent element masses), then the lumped masses'

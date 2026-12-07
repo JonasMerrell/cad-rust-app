@@ -78,3 +78,21 @@ The first build compiles OpenCascade (about 20 minutes).
   fm.displacement(0, top)                            # average over the patch, mm
   fm.modal(6), fm.energy_shares(0)
   ```
+
+  Damping and vibration: give each part its loss factor (structural damping η; steel about 0.0005,
+  aluminum 0.0003, epoxy granite 0.02-0.04, polymers 0.02) and the modes come with theirs, the parts' η
+  weighted by where each mode stores its strain energy. A mode that lives in a low-loss part rings: at
+  resonance it amplifies the static deflection about 1/η times.
+
+  ```python
+  fm.add_body(tube._s, 200e3, 0.29, 7.85, 3.0, 'tube', eta=0.0005)
+  fm.add_body(casting._s, 30e3, 0.25, 2.35, 12.0, 'casting', eta=0.02)
+  fm.mesh(); fm.fix(base)
+  fm.modal(12)
+  fm.mode_losses()                  # each mode's loss factor
+  fm.strain_shares(0)               # each part's share of mode 0's strain energy
+  # frequency response: the complex displacement of a patch per case and frequency, by superposing the
+  # lowest `count` modes (each damped by its loss factor) plus the static share of the rest
+  H = fm.frf([[(tip, (0, 0, 1.0))]], tip, freqs=[50, 100, 150], count=30)
+  abs(H[0][2][2])                   # |uz| at 150 Hz, mm per N
+  ```
