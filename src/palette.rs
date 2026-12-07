@@ -30,6 +30,8 @@ enum Action {
     Web(usize),
     /// Switch to theme i of `theme::themes()`.
     Theme(usize),
+    /// Switch to layout i of `layout::LAYOUTS`.
+    Layout(usize),
 }
 
 #[derive(Clone)]
@@ -343,6 +345,9 @@ fn commands(app: &App) -> Vec<Cmd> {
     v.push(cmd("Keyboard shortcuts", "Help", "keyboard", Some("F1"), "keys help hotkeys list", Action::Run(|a| a.session.show_shortcuts = true)));
     v.push(cmd("New document", "File", "file", Some("Ctrl+N"), "new part blank start", Action::Run(|a| a.guard(crate::session::Pending::New))));
     v.push(cmd("Version control (git)", "File", "branch", None, "git github history commit push pull track changes versions repository", Action::Run(crate::vcs_ui::toggle)));
+    for (i, l) in crate::layout::LAYOUTS.iter().enumerate() {
+        v.push(cmd(format!("Layout: {}", l.name), "Layout", "configurations", None, "layout toolbar ribbon panel tree arrangement workspace", Action::Layout(i)));
+    }
     for (i, t) in crate::theme::themes().iter().enumerate() {
         v.push(cmd(format!("Theme: {}", t.name), "Theme", "palette", None, "theme colours appearance look style dark light", Action::Theme(i)));
     }
@@ -598,6 +603,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             Action::Run(f) => f(app),
             Action::Web(i) => crate::web_pages::open_index(app, i),
             Action::Theme(i) => app.session.pick_theme = Some(i),
+            Action::Layout(i) => crate::layout::set(i),
         }
         app.scene_dirty = true;
     } else if close {

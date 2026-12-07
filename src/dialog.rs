@@ -302,17 +302,31 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut export_flat = false;
     let custom_defs = app.doc.custom_features.clone();
 
+    // docked: the dialog covers the side panel (the feature tree) instead of floating over the model
+    let dock = if !phone && crate::layout::get().docked_dialog { app.sidebar_rect } else { None };
     let area = egui::Area::new(egui::Id::new("feature-dialog")).order(egui::Order::Middle);
-    let area = if phone { area.pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(rect.left(), rect.bottom())) } else { area.fixed_pos(rect.min + egui::vec2(10.0, 10.0)) };
+    let area = if let Some(d) = dock {
+        area.fixed_pos(d.min)
+    } else if phone {
+        area.pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(rect.left(), rect.bottom()))
+    } else {
+        area.fixed_pos(rect.min + egui::vec2(10.0, 10.0))
+    };
     area.show(ui.ctx(), |ui| {
-        egui::Frame::new()
-            .fill(theme::window())
-            .stroke(Stroke::new(1.0, theme::border()))
-            .corner_radius(10)
-            .inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 12 })
-            .shadow(ui.visuals().window_shadow)
+        let frame = egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 12 });
+        let frame = if dock.is_some() {
+            frame.fill(theme::panel()).corner_radius(theme::card_radius())
+        } else {
+            frame.fill(theme::window()).stroke(Stroke::new(1.0, theme::border())).corner_radius(10).shadow(ui.visuals().window_shadow)
+        };
+        frame
             .show(ui, |ui| {
-                ui.set_width(if phone { rect.width() - 20.0 } else { 300.0 });
+                if let Some(d) = dock {
+                    ui.set_width(d.width() - 24.0);
+                    ui.set_min_height(d.height() - 22.0);
+                } else {
+                    ui.set_width(if phone { rect.width() - 20.0 } else { 300.0 });
+                }
                 ui.horizontal(|ui| {
                     ui.add(icons::image(kind, 18.0).tint(theme::icon()));
                     ui.label(RichText::new(&name).family(theme::medium()).size(13.0));
