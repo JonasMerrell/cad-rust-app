@@ -1021,6 +1021,10 @@ pub struct Operation {
     pub ref_diameter: f64,
     /// Trace and V-carve: the sketches (feature ids in the Part Studio) whose curves to follow.
     pub sketches: Vec<u64>,
+    /// 3D finishing (parallel, waterline, scallop, pencil): sketches whose closed shapes the tool centre stays
+    /// inside, seen from above (none: the whole part). Keeps a finish on one feature off every other face whose
+    /// slope is in range (a chamfer, the edges of holes and pockets).
+    pub boundary: Vec<u64>,
     /// Trace: depth below the surface; V-carve: deepest cut (0 = as deep as the V-bit goes).
     pub depth: f64,
     /// Contour: radius of the arcs that lead onto and off the wall (0 = ramp straight along it). New contours
@@ -1217,6 +1221,7 @@ impl Default for Operation {
             rest: false,
             ref_diameter: 0.0,
             sketches: vec![],
+            boundary: vec![],
             depth: 0.0,
             lead: 0.0,
             overlap: 1.5,
