@@ -319,7 +319,7 @@ mod tests {
         // the built geometry goes along, the CAM simulations don't
         let cache = doc.parent().unwrap().join(crate::build_cache::DIR);
         std::fs::create_dir_all(cache.join(crate::cam_sim_cache::SUB)).unwrap();
-        std::fs::write(cache.join("00000000000000aa.json.gz"), b"geometry").unwrap();
+        std::fs::write(cache.join("00000000000000aa.part.gz"), b"geometry").unwrap();
         std::fs::write(cache.join(crate::cam_sim_cache::SUB).join("00000000000000bb.sim.gz"), b"sim").unwrap();
         assert_eq!(folder_of(&doc).as_deref(), doc.parent());
         let git = crate::vcs::version().is_some();
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(got, into.join("Robot- arm").join("Robot- arm.json"));
         assert_eq!(std::fs::read_to_string(into.join("Robot- arm/cam/op1.tap")).unwrap(), "G0 X0\n".repeat(100));
         let got_cache = into.join("Robot- arm").join(crate::build_cache::DIR);
-        assert!(got_cache.join("00000000000000aa.json.gz").is_file());
+        assert!(got_cache.join("00000000000000aa.part.gz").is_file());
         assert!(!got_cache.join(crate::cam_sim_cache::SUB).exists());
         if git {
             let s = crate::vcs::status(&got).unwrap();

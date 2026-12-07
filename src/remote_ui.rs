@@ -17,6 +17,8 @@ use crate::theme;
 
 /// How often an open remote document is checked for changes made over there.
 const POLL: Duration = Duration::from_secs(5);
+/// How often the caches of the open working copy are offered back to the other computer.
+const CACHE_PUSH: Duration = Duration::from_secs(180);
 
 type Rx<T> = Option<Receiver<T>>;
 
@@ -67,6 +69,9 @@ pub struct RemoteUi {
     offline: Option<String>,
     /// For waking the UI when a thread is done.
     ctx: Option<egui::Context>,
+    /// Cache entries being sent back (`remote::push_cache`), and when that last started.
+    cache_push: Rx<Result<usize, String>>,
+    cache_pushed: Option<Instant>,
 }
 
 fn ensure_loaded(app: &mut App) {
@@ -126,6 +131,8 @@ pub fn document_opened(app: &mut App, p: &Path) {
     r.conflict = None;
     // check right away (a working copy opened from the recent list may be behind)
     r.polled = None;
+    // and send what the last session here worked out without a save
+    r.cache_pushed = None;
 }
 
 /// After a save to `p`: send it back when it is a working copy. A note for the "Saved" message.
@@ -316,6 +323,19 @@ fn poll_remote(app: &mut App, ctx: &egui::Context) {
         if let Some(link) = remote::link_for(&p) {
             app.remote.polling = with_client(app, move |c| remote::check(c, &link), Err);
         }
+    }
+    // toolpaths, simulations and builds worked out here go back now and then (a save sends them too)
+    if let Some(Ok(res)) = app.remote.cache_push.as_ref().map(|rx| rx.try_recv()) {
+        app.remote.cache_push = None;
+        match res {
+            Ok(n) if n > 0 => log::info!("sent {n} cache entries of {}", p.display()),
+            Ok(_) => {}
+            Err(e) => log::info!("could not send the caches of {}: {e}", p.display()),
+        }
+    }
+    if !busy && app.remote.cache_push.is_none() && app.remote.cache_pushed.is_none_or(|t| t.elapsed() >= CACHE_PUSH) {
+        app.remote.cache_pushed = Some(Instant::now());
+        app.remote.cache_push = with_client(app, move |c| remote::push_cache(c, &p), Err);
     }
     ctx.request_repaint_after(POLL);
 }

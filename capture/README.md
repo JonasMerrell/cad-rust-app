@@ -93,8 +93,11 @@ sha256 as `ETag`; `If-None-Match` gives 304 while it is unchanged),
 `PUT /api/doc/<id>/content` with `If-Match: "<etag>"` (412 when the file
 changed here since that copy, nothing written; `?copy=<name>` saves a new
 document beside it), `GET /api/doc/<id>/files` and
-`GET|PUT /api/doc/<id>/files/.rcad-chats/<file>` for its chats (the
-`.rcad-cache` build cache can be read, not written). Writes are atomic, stay
+`GET|PUT /api/doc/<id>/files/.rcad-chats/<file>` for its chats, and
+`GET|PUT /api/doc/<id>/files/.rcad-cache/[<kind>/]<key>.<ext>` for the caches
+the computers share (Part Studio builds, toolpaths, simulations: see
+`src/cache_sync.rs`); a cache entry is only ever added, never replaced, and
+only when it is what its name says. Writes are atomic, stay
 inside the document's folder, wait while Claude works on the document from the
 phone, and a save into a git project is committed and synced as after a phone
 chat. `GET /api/ping` says `"files": true` when the service can do this.

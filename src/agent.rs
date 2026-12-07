@@ -169,6 +169,7 @@ impl Session {
         self.proj.clear();
         self.result = self.kernel.rebuild_blocking(self.cur, &self.doc)?;
         self.keep_built(&self.result.clone());
+        let built_from = self.result.key != 0 && self.result.key == self.kernel.cache_key(&self.doc);
         for f in &mut self.doc.features {
             if let (Op::Sketch { frame, .. }, Some(fr)) = (&mut f.op, self.result.frames.get(&f.id)) {
                 *frame = *fr;
@@ -176,6 +177,11 @@ impl Session {
         }
         // persistent names of the faces and edges features refer to, so later changes keep them
         self.doc.apply_ref_updates(&self.result.refs);
+        if built_from {
+            // the frames and names just taken in come from this very geometry (as the editor does): it is the
+            // document's geometry now too, kept under its key when the document is saved
+            self.result.key = self.kernel.cache_key(&self.doc);
+        }
         Ok(())
     }
 
@@ -351,7 +357,7 @@ impl Session {
                     let server = crate::remote::load_server().ok_or_else(|| format!("saved {path} here, but no computer is paired to send it to {}", l.host))?;
                     let c = crate::remote::Client::connect(&server).map_err(|e| format!("saved {path} here, but can't reach {}: {e}", l.host))?;
                     match crate::remote::push(&c, std::path::Path::new(&path), force.then_some("*")) {
-                        Ok(p) => v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats}),
+                        Ok(p) => v["remote"] = json!({"host": l.host, "path": l.remote_path, "etag": p.etag, "chats_sent": p.chats, "cache_entries_sent": p.cache_sent}),
                         Err(crate::remote::SaveError::Stale(_)) => {
                             return Err(format!(
                                 "saved {path} here, but {} changed {} since it was opened, so it wasn't sent: open_document the remote one again (dropping these changes), save_document with overwrite_remote: true (dropping theirs), or save_document to another path",
@@ -1341,6 +1347,13 @@ fn open_remote(what: &str) -> R<(String, Option<String>, usize)> {
         return Err(format!("{} has no document {what}; it has: {}", c.host, names.join(", ")));
     };
     let o = crate::remote::open(&c, d)?;
+    // what an earlier session here worked out without a save goes back meanwhile
+    let local = o.local.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = crate::remote::push_cache(&c, &local) {
+            log::info!("could not send the caches of {}: {e}", local.display());
+        }
+    });
     let note = o.kept_local.then(|| "the working copy had a save that never reached the other computer: it was kept, and goes over with the next save_document".to_string());
     Ok((o.local.to_string_lossy().into_owned(), note, o.files))
 }

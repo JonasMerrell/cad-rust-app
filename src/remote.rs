@@ -3,7 +3,7 @@
 //!
 //! Pairing stores the receiver's address and token in `~/.config/cad-rust-app/remote.json`
 //! (token encrypted for the user on Windows, the file readable only by them elsewhere). Opening
-//! a remote document downloads it, with its chats and build cache entries, into a working copy in
+//! a remote document downloads it, with its chats and cache entries (`cache_sync`), into a working copy in
 //! the user cache folder (`<cache>/cad-rust-app/remote/<host>/<root>/<path>`), and the editor opens
 //! that copy like any other file. Beside it a hidden link file (`.<name>.rcad-remote`) remembers
 //! which remote document it is and the etag (sha256) of the copy it was made from.
@@ -13,6 +13,10 @@
 //! computer), and the editor offers to reload theirs, keep mine, or save mine as a copy. A
 //! working copy whose last save never reached the receiver (no network) is kept as it is when the
 //! document is opened again, so the next save sends it.
+//!
+//! The caches of a working copy's folder go back too ([`push_cache`]): after each save, and in the
+//! background after opening (what the last session worked out without a save) and every few minutes,
+//! so the toolpaths, simulations and builds one computer made open ready on the next.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,8 +25,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Biggest file downloaded from the build cache (bigger entries are rebuilt here instead).
-const MAX_CACHE_ENTRY: u64 = 64 << 20;
 
 // ---------------------------------------------------------------- pairing
 
@@ -502,12 +504,15 @@ pub fn id_path(id: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Whether a side file path from the server is one to keep: `.rcad-chats/<name>.json` or
-/// `.rcad-cache/<hex>.json.gz`, nothing else.
+/// Whether a side file path from the server is one to keep: `.rcad-chats/<name>.json` or a cache
+/// entry (`cache_sync::is_entry`), nothing else.
 fn side_ok(rel: &str) -> bool {
+    if crate::cache_sync::is_entry(rel) {
+        return true;
+    }
     let Some((dir, name)) = rel.split_once('/') else { return false };
     let plain = !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    plain && ((dir == crate::claude_chats::DIR && name.ends_with(".json")) || (dir == crate::build_cache::DIR && name.ends_with(".json.gz")))
+    plain && dir == crate::claude_chats::DIR && name.ends_with(".json")
 }
 
 /// What opening a remote document did.
@@ -546,10 +551,13 @@ pub fn open(c: &Client, doc: &RemoteDoc) -> Result<Opened, String> {
     let files = pull_files(c, &local, &mut link).unwrap_or(0);
     crate::session::write_atomic(&local, &bytes).map_err(|e| format!("can't write {}: {e}", local.display()))?;
     write_link(&local, &link)?;
+    // the working copy's folder keeps its caches, as the document's folder over there does, so what is
+    // worked out here can go back
+    let _ = std::fs::create_dir_all(local.parent().unwrap().join(crate::cache_sync::DIR));
     Ok(Opened { local, kept_local: false, files })
 }
 
-/// Copy the document's chats (newer than here) and build cache entries (missing here) into the
+/// Copy the document's chats (newer than here) and cache entries (missing here) into the
 /// working copy's folder. How many were copied.
 fn pull_files(c: &Client, local: &Path, link: &mut Link) -> Result<usize, String> {
     let folder = local.parent().unwrap();
@@ -558,11 +566,24 @@ fn pull_files(c: &Client, local: &Path, link: &mut Link) -> Result<usize, String
         if !side_ok(&f.path) {
             continue;
         }
-        let dest = folder.join(&f.path);
-        let is_cache = f.path.starts_with(crate::build_cache::DIR);
-        if is_cache && (dest.is_file() || f.size > MAX_CACHE_ENTRY) {
+        let is_cache = crate::cache_sync::is_entry(&f.path);
+        if is_cache {
+            let Some(dest) = crate::cache_sync::file_in(folder, &f.path) else { continue };
+            if dest.is_file() || f.size > crate::cache_sync::MAX_ENTRY {
+                continue;
+            }
+            let bytes = c.file(&link.id, &f.path)?;
+            match crate::cache_sync::check(&f.path, &bytes) {
+                None => {
+                    if crate::cache_sync::write(&dest, &bytes).map_err(|e| e.to_string())? {
+                        n += 1;
+                    }
+                }
+                Some(e) => log::warn!("{} from {}: {e}", f.path, c.host),
+            }
             continue;
         }
+        let dest = folder.join(&f.path);
         let here = std::fs::read(&dest).ok().map(|b| sha256_hex(&b));
         if !is_cache && here.is_some() && here == f.etag {
             link.files.insert(f.path.clone(), here.unwrap());
@@ -575,9 +596,7 @@ fn pull_files(c: &Client, local: &Path, link: &mut Link) -> Result<usize, String
         let bytes = c.file(&link.id, &f.path)?;
         std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
         crate::session::write_atomic(&dest, &bytes).map_err(|e| e.to_string())?;
-        if !is_cache {
-            link.files.insert(f.path.clone(), sha256_hex(&bytes));
-        }
+        link.files.insert(f.path.clone(), sha256_hex(&bytes));
         n += 1;
     }
     Ok(n)
@@ -591,6 +610,44 @@ pub struct Pushed {
     pub chats: usize,
     /// Chat files the other computer changed meanwhile (kept as they are there).
     pub chat_conflicts: usize,
+    /// Cache entries sent (`push_cache`).
+    pub cache_sent: usize,
+}
+
+/// Send the cache entries of a working copy's folder that the other computer doesn't have yet
+/// (newest first, up to `cache_sync::MAX_PUSH` at a time), so it and the computers after it open
+/// the document without working them out again. How many were sent.
+pub fn push_cache(c: &Client, local: &Path) -> Result<usize, String> {
+    let link = link_for(local).ok_or("this isn't a copy of a remote document")?;
+    let folder = local.parent().unwrap();
+    let mut mine = crate::cache_sync::entries(&folder.join(crate::cache_sync::DIR));
+    if mine.is_empty() {
+        return Ok(0);
+    }
+    let theirs: std::collections::HashSet<String> = c.files(&link.id)?.into_iter().map(|f| f.path).collect();
+    mine.retain(|e| !theirs.contains(&e.0) && e.2 <= crate::cache_sync::MAX_ENTRY);
+    mine.sort_by_key(|e| std::cmp::Reverse(e.3));
+    let (mut n, mut total) = (0, 0);
+    for (rel, file, size, _) in mine {
+        if total + size > crate::cache_sync::MAX_PUSH {
+            break;
+        }
+        let Ok(bytes) = std::fs::read(&file) else { continue };
+        if crate::cache_sync::check(&rel, &bytes).is_some() {
+            continue;
+        }
+        match c.put(&link.id, Some(&rel), &bytes, "") {
+            Ok(_) => {
+                n += 1;
+                total += size;
+            }
+            // another computer sent it meanwhile
+            Err(SaveError::Stale(_)) => {}
+            // (a server from before cache entries went both ways refuses the first one)
+            Err(e) => return if n > 0 { Ok(n) } else { Err(e.to_string()) },
+        }
+    }
+    Ok(n)
 }
 
 /// Send a saved working copy back. `base` overrides the etag it was made from (`"*"`: replace
@@ -626,6 +683,14 @@ pub fn push(c: &Client, local: &Path, base: Option<&str>) -> Result<Pushed, Save
         }
     }
     let _ = write_link(local, &link);
+    // what the save worked out (written in the background) goes over too
+    crate::build_cache::wait_written(Duration::from_secs(10));
+    crate::cam_sim_cache::wait_written(Duration::from_secs(10));
+    crate::cam_sim_saves::flush(Duration::from_secs(10));
+    match push_cache(c, local) {
+        Ok(n) => out.cache_sent = n,
+        Err(e) => log::warn!("could not send the caches of {name}: {e}"),
+    }
     Ok(out)
 }
 
@@ -715,8 +780,9 @@ mod tests {
         }
         assert_eq!(id_path("x-YQ"), None);
         assert_eq!(id_path("0-!!"), None);
-        assert!(side_ok(".rcad-chats/1700000000-ab12.json") && side_ok(".rcad-chats/c1.context.json") && side_ok(".rcad-cache/00000000000000ab.json.gz"));
-        for bad in [".rcad-chats/../x.json", ".git/config", ".rcad-chats/.gitignore", ".rcad-cache/a.json", ".rcad-chats/a/b.json", "x.json"] {
+        assert!(side_ok(".rcad-chats/1700000000-ab12.json") && side_ok(".rcad-chats/c1.context.json") && side_ok(".rcad-cache/00000000000000ab.part.gz"));
+        assert!(side_ok(".rcad-cache/cam-sim/00000000000000ab.sim.gz") && side_ok(".rcad-cache/cam-build/00000000000000ab.build.gz"));
+        for bad in [".rcad-chats/../x.json", ".git/config", ".rcad-chats/.gitignore", ".rcad-cache/a.json", ".rcad-chats/a/b.json", "x.json", ".rcad-cache/cam-sim/../../x.sim.gz"] {
             assert!(!side_ok(bad), "{bad}");
         }
     }
@@ -836,7 +902,15 @@ mod tests {
         let mut files = BTreeMap::new();
         files.insert("doc".to_string(), doc.clone());
         files.insert(".rcad-chats/c1.json".to_string(), chat.clone());
-        files.insert(".rcad-cache/00000000000000ab.json.gz".to_string(), b"gz".to_vec());
+        let entry = {
+            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            e.write_all(b"RCADPRT1").unwrap();
+            e.write_all(&0xabu64.to_le_bytes()).unwrap();
+            e.finish().unwrap()
+        };
+        files.insert(".rcad-cache/00000000000000ab.part.gz".to_string(), entry);
+        // one that isn't what its name says is left there
+        files.insert(".rcad-cache/cam-sim/00000000000000ab.sim.gz".to_string(), b"not gzip".to_vec());
         let st = Arc::new(Mutex::new(Fake { files, puts: vec![] }));
         let url = serve(st.clone());
         assert!(Client::connect(&Server { urls: vec![url.clone()], token: "nope".into(), host: String::new() }).is_err());
@@ -852,7 +926,7 @@ mod tests {
         assert_eq!(o.files, 2);
         let folder = o.local.parent().unwrap();
         assert_eq!(std::fs::read(folder.join(".rcad-chats/c1.json")).unwrap(), chat);
-        assert!(folder.join(".rcad-cache/00000000000000ab.json.gz").is_file());
+        assert!(folder.join(".rcad-cache/00000000000000ab.part.gz").is_file());
         let link = link_for(&o.local).unwrap();
         assert_eq!(link.etag, sha256_hex(&doc));
         assert_eq!(check(&c, &link).unwrap(), None);
@@ -894,6 +968,23 @@ mod tests {
         assert_eq!(p.chats, 2); // c1.json changed, c1.context.json is new
         assert!(String::from_utf8_lossy(&st.lock().unwrap().files[".rcad-chats/c1.json"]).contains("from the PC"));
         assert_eq!(push(&c, &o.local, None).unwrap().chats, 0); // nothing new the second time
+
+        // toolpaths worked out here go over (with the next save, or push_cache), once
+        let rel = ".rcad-cache/cam-build/00000000000000cd.build.gz";
+        let built = {
+            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            e.write_all(b"RCADBLD1").unwrap();
+            e.write_all(&0xcdu64.to_le_bytes()).unwrap();
+            e.finish().unwrap()
+        };
+        crate::cache_sync::write(&crate::cache_sync::file_in(folder, rel).unwrap(), &built).unwrap();
+        // a damaged one stays here
+        crate::cache_sync::write(&crate::cache_sync::file_in(folder, ".rcad-cache/cam-build/00000000000000ce.build.gz").unwrap(), b"junk").unwrap();
+        assert_eq!(push_cache(&c, &o.local).unwrap(), 1);
+        assert_eq!(st.lock().unwrap().files[rel], built);
+        assert_eq!(st.lock().unwrap().puts.last().unwrap(), &(rel.to_string(), String::new()), "only ever added");
+        assert!(!st.lock().unwrap().files.contains_key(".rcad-cache/cam-build/00000000000000ce.build.gz"));
+        assert_eq!(push_cache(&c, &o.local).unwrap(), 0);
 
         // save as a copy: a new document, which the working copy becomes
         std::fs::write(&o.local, &mine).unwrap();

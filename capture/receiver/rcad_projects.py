@@ -38,10 +38,13 @@ token as the Capture app). Standard library only.
     PUT  /api/doc/<id>/content              save it back: If-Match "<etag>" of the copy it was made
                                             from, refused with 412 (and the etag here) when this copy
                                             changed since; ?copy=<name> saves a new document beside it
-    GET  /api/doc/<id>/files                its chats (.rcad-chats) and its folder's build cache
-                                            entries (.rcad-cache), each with size, mtime and etag
+    GET  /api/doc/<id>/files                its chats (.rcad-chats), each with size, mtime and etag,
+                                            and its folder's cache entries (.rcad-cache, CACHE_KINDS)
     GET  /api/doc/<id>/files/<dir>/<file>   one of those; PUT one of its chats (If-Match, or
                                             If-None-Match: * for a new one)
+    GET  /api/doc/<id>/files/.rcad-cache/[<kind>/]<key>.<ext>
+                                            a cache entry; PUT a new one (If-None-Match: *): checked,
+                                            never replaced, the folder trimmed to CACHE_FOLDER_LIMIT
 
     Folders of projects, moves and a project's other files are rcad serve's (src/serve.rs), which
     runs beside this on loopback (--serve-url); these are passed on to it:
@@ -92,6 +95,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 try:  # printing from the phone: the filament hub, the Trad Rack lanes, orca-slice (installed next to this file)
     import rcad_print
@@ -136,10 +140,93 @@ MAX_IMAGE_BYTES = 8 << 20
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 # a document's own files desktop rCAD on another computer may read (and, for chats, write): by
 # folder beside the document, the file names allowed there
-SIDE_DIRS = {".rcad-chats": r"[A-Za-z0-9-]{1,64}(\.context)?\.json", ".rcad-cache": r"[0-9a-f]{16}\.json\.gz"}
+SIDE_DIRS = {".rcad-chats": r"[A-Za-z0-9-]{1,64}(\.context)?\.json"}
+# the caches kept beside a document (src/cache_sync.rs), which computers send each other through
+# here: by subfolder of .rcad-cache ("" itself), the file names allowed there and what each starts
+# with unpacked (one of these, then the key of its name)
+SIDE_CACHE = ".rcad-cache"
+CACHE_KINDS = {
+    "": (r"[0-9a-f]{16}\.part\.gz", (b"RCADPRT1",)),
+    "cam-build": (r"[0-9a-f]{16}\.build\.gz", (b"RCADBLD1",)),
+    "cam-ops": (r"[0-9a-f]{16}\.state\.gz", (b"RCADOPS1", b"RCADMVS1")),
+    "cam-sim": (r"[0-9a-f]{16}\.sim\.gz", (b"RCADSIM1",)),
+}
+# biggest cache entry taken, and most a folder's caches keep (least recently used go first)
+MAX_CACHE_ENTRY = 64 << 20
+CACHE_FOLDER_LIMIT = 2 << 30
+CACHE_IGNORE = "# rCAD's caches, remade from the document when missing\n*\n"
 # biggest upload: a document carries its imported STEP and mesh files inside it
 MAX_UPLOAD = 512 << 20
 CHATS_IGNORE = "# rCAD's Claude chats: kept on this computer, not in version control\n*\n"
+
+
+def cache_file(folder, rel):
+    """The file of cache entry `rel` (`.rcad-cache/[<kind>/]<key>.<ext>`) in a document's folder, or
+    None when `rel` isn't one or a folder on the way is a link or not a folder."""
+    parts = (rel or "").split("/")
+    if len(parts) not in (2, 3) or parts[0] != SIDE_CACHE:
+        return None
+    kind = parts[1] if len(parts) == 3 else ""
+    if kind not in CACHE_KINDS or not re.fullmatch(CACHE_KINDS[kind][0], parts[-1]):
+        return None
+    d = folder
+    for sub in parts[:-1]:
+        d = os.path.join(d, sub)
+        if os.path.islink(d) or (os.path.exists(d) and not os.path.isdir(d)):
+            return None
+    f = os.path.join(d, parts[-1])
+    if os.path.islink(f) or os.path.realpath(f) != os.path.join(os.path.realpath(folder), *parts):
+        return None
+    return f
+
+
+def check_cache(rel, src):
+    """Why the file `src` can't be the cache entry `rel`, or None."""
+    parts = rel.split("/")
+    kind = parts[1] if len(parts) == 3 else ""
+    try:
+        if os.path.getsize(src) > MAX_CACHE_ENTRY:
+            return "the entry is too big"
+        with open(src, "rb") as f:
+            if f.read(3) != b"\x1f\x8b\x08":
+                return "a cache entry is gzip"
+        with gzip.open(src, "rb") as g:
+            head = g.read(16)
+    except (OSError, EOFError, zlib.error):
+        return "the entry isn't valid gzip"
+    key = int(parts[-1][:16], 16)
+    ok = len(head) == 16 and head[:8] in CACHE_KINDS[kind][1] and head[8:] == key.to_bytes(8, "little")
+    return None if ok else "that isn't this kind of cache entry, or not this one"
+
+
+def cache_entries(folder):
+    """The cache entries in a document's folder: (path relative to it, file, size, mtime)."""
+    out = []
+    for kind in CACHE_KINDS:
+        d = os.path.join(folder, SIDE_CACHE, kind) if kind else os.path.join(folder, SIDE_CACHE)
+        if os.path.islink(d) or not os.path.isdir(d):
+            continue
+        for n in os.listdir(d):
+            rel = f"{SIDE_CACHE}/{kind}/{n}" if kind else f"{SIDE_CACHE}/{n}"
+            f = os.path.join(d, n)
+            if re.fullmatch(CACHE_KINDS[kind][0], n) and not os.path.islink(f) and os.path.isfile(f):
+                st = os.stat(f)
+                out.append((rel, f, st.st_size, st.st_mtime))
+    return out
+
+
+def trim_cache(folder, limit):
+    """Trim a document folder's caches to `limit` bytes, least recently used first."""
+    entries = cache_entries(folder)
+    total = sum(e[2] for e in entries)
+    for _, f, size, _ in sorted(entries, key=lambda e: e[3]):
+        if total <= limit:
+            break
+        try:
+            os.unlink(f)
+            total -= size
+        except OSError:
+            pass
 
 
 def default_roots():
@@ -1136,8 +1223,11 @@ class Projects:
         return h.hexdigest()
 
     def side_file(self, path, rel):
-        """The path of one of a document's own files (`.rcad-chats/<name>` or `.rcad-cache/<name>`
-        in its folder), or None: nothing else is reachable, and nothing outside that folder."""
+        """The path of one of a document's own files (`.rcad-chats/<name>`, or a cache entry:
+        `cache_file`) in its folder, or None: nothing else is reachable, and nothing outside that
+        folder."""
+        if (rel or "").startswith(SIDE_CACHE + "/"):
+            return cache_file(os.path.dirname(path), rel)
         parts = (rel or "").split("/")
         if len(parts) != 2 or parts[0] not in SIDE_DIRS or not re.fullmatch(SIDE_DIRS[parts[0]], parts[1]):
             return None
@@ -1171,6 +1261,9 @@ class Projects:
                     continue
                 st = os.stat(f)
                 out.append({"path": f"{d}/{n}", "size": st.st_size, "modified": int(st.st_mtime), "etag": self.etag(f)})
+        # cache entries are named by their content's key: no etag to work out
+        for rel, _, size, mtime in sorted(cache_entries(os.path.dirname(path))):
+            out.append({"path": rel, "size": size, "modified": int(mtime), "etag": None})
         return 200, {"files": out}
 
     def put_file(self, did, rel, src, if_match, client=""):
@@ -1185,12 +1278,12 @@ class Projects:
             target = path if rel is None else self.side_file(path, rel)
             if not target:
                 return 400, {"error": "that file can't be written"}
+            if rel is not None and rel.startswith(SIDE_CACHE + "/"):
+                return self.put_cache(path, rel, target, src, if_match)
             if rel is None or rel.startswith(".rcad-chats/"):
                 err = check_doc(src) if rel is None else check_chat(src, os.path.basename(path))
                 if err:
                     return 400, {"error": err}
-            elif rel.startswith(".rcad-cache/"):
-                return 400, {"error": "the build cache is rebuilt here, not uploaded"}
             with self.lock:
                 running = self.busy.get(path)
                 if rel is None and running and running in self.jobs and not self.jobs[running].done:
@@ -1219,6 +1312,24 @@ class Projects:
             threading.Thread(target=self.github, args=(["sync", "--doc", path, "--message", f"Saved from rCAD on {who}"], 180), daemon=True).start()
             res["git"] = True
         return 200, res
+
+    def put_cache(self, path, rel, target, src, if_match):
+        """Take a cache entry another computer made (the uploaded `src`): only a new one
+        (If-None-Match: *), only one that is what its name says, never over one that is here."""
+        if if_match != "":
+            return 428, {"error": "cache entries are only ever added (If-None-Match: *)"}
+        if os.path.lexists(target):
+            return 412, {"error": "that entry is here already"}
+        err = check_cache(rel, src)
+        if err:
+            return 400, {"error": err}
+        with self.lock:
+            if os.path.lexists(target):
+                return 412, {"error": "that entry is here already"}
+            os.replace(src, target)
+        size = os.path.getsize(target)
+        trim_cache(os.path.dirname(path), CACHE_FOLDER_LIMIT)
+        return 200, {"ok": True, "size": size}
 
     def copy_name(self, did, name):
         """The path for a copy of a document named `name` in its folder, or (None, error)."""
@@ -1265,6 +1376,12 @@ class Projects:
         if d.endswith(".rcad-chats") and not os.path.exists(os.path.join(d, ".gitignore")):
             with open(os.path.join(d, ".gitignore"), "w") as g:
                 g.write(CHATS_IGNORE)
+        if rel.startswith(SIDE_CACHE + "/"):
+            # the cache folders stay out of version control, as the editor keeps them
+            for c in {d, os.path.join(os.path.dirname(path), SIDE_CACHE)}:
+                if not os.path.exists(os.path.join(c, ".gitignore")):
+                    with open(os.path.join(c, ".gitignore"), "w") as g:
+                        g.write(CACHE_IGNORE)
         return d
 
     # ---------------------------------------------------------------- feature tree edits
@@ -2266,11 +2383,19 @@ def handle(h, method, p, projects, body=None):
         if method == "GET" and p[3:] == ["files"]:
             h.send_json(*projects.side_files(did))
             return True
-        if method == "GET" and len(p) == 6 and p[3] == "files":
+        if method == "GET" and len(p) in (6, 7) and p[3] == "files":
             path = projects.resolve(did)
-            f = projects.side_file(path, p[4] + "/" + p[5]) if path else None
+            rel = "/".join(p[4:])
+            f = projects.side_file(path, rel) if path else None
             if not f or not os.path.isfile(f):
                 h.send_json(404, {"error": "no such file"})
+            elif rel.startswith(SIDE_CACHE + "/"):
+                # named by its key; the entries used go last when the folder is trimmed
+                try:
+                    os.utime(f)
+                except OSError:
+                    pass
+                send_tagged(h, f, p[-1])
             else:
                 send_tagged(h, f, projects.etag(f))
             return True
@@ -2373,6 +2498,9 @@ def handle_put(h, p, projects):
         PUT /api/doc/<id>/content?copy=<name>   the upload as a new document <name>.json beside it
         PUT /api/doc/<id>/files/.rcad-chats/<f> a chat file, If-Match as above or If-None-Match: *
                                                 for a new one
+        PUT /api/doc/<id>/files/.rcad-cache/[<kind>/]<key>.<ext>
+                                                a new cache entry (If-None-Match: *), checked and
+                                                never replaced (CACHE_KINDS)
 
     True if handled (the body is read or drained either way)."""
     if not (len(p) >= 4 and p[:2] == ["api", "doc"]):
@@ -2380,14 +2508,14 @@ def handle_put(h, p, projects):
     did = p[2]
     if p[3:] == ["content"]:
         rel = None
-    elif len(p) == 6 and p[3] == "files":
-        rel = p[4] + "/" + p[5]
+    elif len(p) in (6, 7) and p[3] == "files":
+        rel = "/".join(p[4:])
     else:
         return False
     q = urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query)
     copy = (q.get("copy") or [None])[0]
     n = h.length()
-    if n <= 0 or n > MAX_UPLOAD:
+    if n <= 0 or n > (MAX_CACHE_ENTRY if rel and rel.startswith(SIDE_CACHE + "/") else MAX_UPLOAD):
         h.drain()
         h.send_json(413 if n > 0 else 411, {"error": "bad size"})
         return True
