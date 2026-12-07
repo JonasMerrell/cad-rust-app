@@ -58,17 +58,45 @@ jobs:
           mkdir -p dist/rcad/icon
           cp assets/icon/rcad.svg assets/icon/rcad-*.png dist/rcad/icon/
           tar -C dist -cJf rcad-${{ matrix.name }}.tar.xz rcad
+      # rCAD.app in a .dmg, and the program alone in a .tar.xz, signed ad hoc: users allow it once in
+      # System Settings (README, Install). With an Apple Developer ID these secrets sign and notarize it
+      # instead (packaging/macos/README.md).
       - name: Package (macOS)
         if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
-          mkdir -p dist/rcad
-          cp target/release/rcad dist/rcad/rcad
-          strip dist/rcad/rcad
-          cp LICENSE README.md AGENTS.md SCRIPTING.md .mcp.json dist/rcad/
-          cp -r examples dist/rcad/
-          mkdir -p dist/rcad/icon
-          cp assets/icon/rcad.svg assets/icon/rcad-*.png dist/rcad/icon/
-          tar -C dist -cJf rcad-${{ matrix.name }}.tar.xz rcad
+          if [ -n "$MACOS_CERTIFICATE_P12" ]; then
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            keychain_password=$(openssl rand -hex 24)
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            printf %s "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            rm "$RUNNER_TEMP/certificate.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            MACOS_SIGN_IDENTITY=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*) \([0-9A-F]\{40\}\) "Developer ID Application.*/\1/p' | head -n 1)
+            if [ -z "$MACOS_SIGN_IDENTITY" ]; then
+              echo "::error::MACOS_CERTIFICATE_P12 holds no Developer ID Application identity"
+              exit 1
+            fi
+            export MACOS_SIGN_IDENTITY
+            if [ -n "$APPLE_API_KEY_P8" ]; then
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/api-key.p8"
+              export APPLE_API_KEY_PATH="$RUNNER_TEMP/api-key.p8"
+            else
+              echo "::warning::APPLE_API_KEY_P8 is not set: the macOS build is signed but not notarized"
+            fi
+          else
+            echo "::notice::macOS build signed ad hoc (no MACOS_CERTIFICATE_P12): users allow it once in System Settings"
+          fi
+          packaging/macos/package.sh target/release/rcad ${{ matrix.name }}
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

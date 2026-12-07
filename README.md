@@ -10,7 +10,7 @@
   <a href="LICENSE"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-blue"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-egui%20%2B%20wgpu-orange">
   <img alt="Kernel" src="https://img.shields.io/badge/kernel-OpenCascade%207.8-green">
-  <img alt="Releases" src="https://img.shields.io/badge/releases-Linux%20%7C%20Windows-lightgrey">
+  <img alt="Releases" src="https://img.shields.io/badge/releases-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
 </p>
 
 <p align="center">
@@ -46,13 +46,29 @@ follow it through the other tabs.
 
 ## Install
 
-Download a build for Linux (x86-64) or Windows (x86-64) from
+Download a build for Linux (x86-64), macOS (Apple silicon) or Windows (x86-64) from
 [Releases](https://github.com/JonasMerrell/cad-rust-app/releases) (`rcad-<platform>`), unpack it and run
 `rcad`. The archive also contains `AGENTS.md`, `SCRIPTING.md`, `.mcp.json` and the examples. On Linux,
 run `./install.sh` in the unpacked folder to add rCAD and its icon to your app menu
 (`./install.sh --uninstall` removes it). The Linux archive also includes `rcad-web`, the viewer for
 machine web pages, which needs `libwebkit2gtk-4.1` (installed on most desktops;
 `sudo apt install libwebkit2gtk-4.1-0`).
+
+### macOS
+
+Open `rcad-macos-arm64.dmg` and drag rCAD to Applications. rCAD isn't signed by an Apple developer
+account, so the first time you open it macOS says *"Apple could not verify rCAD is free of malware"*.
+Click **Done**, then allow it once:
+
+- **macOS 15 (Sequoia) and later:** open System Settings → Privacy & Security, scroll down to
+  *"rCAD" was blocked to protect your Mac*, click **Open Anyway** and enter your password.
+- **macOS 14 and earlier:** Control-click rCAD in Applications, choose **Open**, then **Open** again.
+- **Or, in Terminal:** `xattr -dr com.apple.quarantine /Applications/rCAD.app`
+
+After that it opens normally, until you install a newer version. To run `rcad` from a terminal too:
+`sudo ln -sf /Applications/rCAD.app/Contents/MacOS/rcad /usr/local/bin/rcad`.
+`rcad-macos-arm64.tar.xz` has the program alone, with the docs and examples. After unpacking it, run
+`xattr -d com.apple.quarantine rcad` once, or macOS stops it.
 
 `rcad --help` lists the command-line modes and `rcad --version` prints the version. Settings, tools
 and templates live in `~/.config/cad-rust-app/`.
