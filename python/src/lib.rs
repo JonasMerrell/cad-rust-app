@@ -23,8 +23,13 @@ mod fea_mesh;
 #[path = "../../src/fea_solve.rs"]
 mod fea_solve;
 
+#[allow(dead_code)] // the app's phone pages thin meshes with the rest
 #[path = "../../src/web_export.rs"]
 mod web_export;
+// (web_export thins big meshes with its decimator)
+#[allow(dead_code)]
+#[path = "../../src/photo_mesh.rs"]
+mod photo_mesh;
 
 create_exception!(_core, OCCError, PyException, "An OpenCascade operation failed.");
 
