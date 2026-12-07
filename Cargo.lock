@@ -4036,6 +4036,8 @@ dependencies = [
  "log",
  "opencascade",
  "opencascade-sys",
+ "pollster 1.0.1",
+ "rayon",
  "rfd",
  "rhai",
  "ring",
@@ -4049,6 +4051,7 @@ dependencies = [
  "ureq",
  "usvg",
  "webpki-roots 0.26.11",
+ "wgpu",
  "windows-sys 0.61.2",
  "winresource",
 ]
