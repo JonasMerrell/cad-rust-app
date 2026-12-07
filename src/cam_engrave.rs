@@ -14,10 +14,30 @@ const SAMPLE: f64 = 0.5;
 
 /// The curves of the operation's sketches in setup XY: closed loops, and open paths chained end to end.
 fn curves(ctx: &Ctx, op: &Operation) -> (Vec<Vec<DVec2>>, Vec<Vec<DVec2>>, Vec<u64>) {
+    sketch_curves(ctx, &op.sketches)
+}
+
+/// A 3D finish's boundary: the closed shapes of its boundary sketches in setup XY (even-odd: a loop inside a
+/// loop is a hole), and the boundary sketch ids that aren't there or hold no closed shape.
+pub(crate) fn boundary_shapes(ctx: &Ctx, op: &Operation) -> (Shapes, Vec<u64>) {
+    let mut contours = vec![];
+    let mut bad = vec![];
+    for id in &op.boundary {
+        let (closed, _, missing) = sketch_curves(ctx, &[*id]);
+        if !missing.is_empty() || closed.is_empty() {
+            bad.push(*id);
+        }
+        contours.extend(closed.into_iter().map(|c| c.into_iter().map(|p| [p.x, p.y]).collect::<Vec<_>>()));
+    }
+    (even_odd(&contours), bad)
+}
+
+/// The curves of these sketches in setup XY: closed loops, and open paths chained end to end; and the ids not found.
+fn sketch_curves(ctx: &Ctx, ids: &[u64]) -> (Vec<Vec<DVec2>>, Vec<Vec<DVec2>>, Vec<u64>) {
     let mut closed = vec![];
     let mut open: Vec<Vec<DVec2>> = vec![];
     let mut missing = vec![];
-    for id in &op.sketches {
+    for id in ids {
         let Some(sk) = ctx.part().sketches.iter().find(|s| s.id == *id) else {
             missing.push(*id);
             continue;

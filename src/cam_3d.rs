@@ -15,7 +15,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use glam::{DVec2, DVec3};
 
 use crate::cam::{OpKind, Operation, Tool, ToolKind};
-use crate::cam_paths::{difference, flat, inside, levels, offset, rect, shapes_area, stepdown, stepover, union_all, Contour, Ctx, Part, Pb, Shapes, Toolpath, P2};
+use crate::cam_paths::{difference, flat, inside, intersection, levels, offset, rect, shapes_area, stepdown, stepover, union_all, Contour, Ctx, Part, Pb, Shapes, Toolpath, P2};
 use crate::cam_sim::{tool_lut, LUT_STEP};
 use crate::cam_stock::StockMap;
 
@@ -673,6 +673,12 @@ struct Fin {
     /// Rest machining: the stock left by earlier operations and the tool's profile; only positions
     /// that cut into it are kept.
     stock: Option<(StockMap, Vec<f32>)>,
+    /// The operation's boundary: the tool centre stays inside these shapes (None: anywhere).
+    bounds: Option<Shapes>,
+    /// Boundary sketches that are gone or hold no closed shape.
+    bad_bounds: Vec<u64>,
+    /// The operation's top: no cutting with the tip above it.
+    zmax: f64,
 }
 
 /// Material thinner than this counts as already cut.
@@ -685,12 +691,44 @@ impl Fin {
         let (a, b) = (op.slope_min.clamp(0.0, 90.0), op.slope_max.clamp(0.0, 90.0));
         let stock = ctx.stock_in.clone().map(|m| (m, tool_lut(t))).filter(|(_, l)| !l.is_empty());
         let top = ctx.stock_in.as_ref().map(|m| m.max_top()).unwrap_or(ctx.stock.1.z).min(ctx.stock.1.z);
-        Fin { d, floor, top, lo_slope: a.min(b).to_radians() - 1e-6, hi_slope: a.max(b).to_radians() + 1e-6, stock }
+        let (bounds, bad_bounds) = if op.boundary.is_empty() {
+            (None, vec![])
+        } else {
+            let (b, bad) = crate::cam_engrave::boundary_shapes(ctx, op);
+            (Some(b), bad)
+        };
+        let zmax = ctx.wz(op.top).unwrap_or(f64::INFINITY);
+        Fin { d, floor, top, lo_slope: a.min(b).to_radians() - 1e-6, hi_slope: a.max(b).to_radians() + 1e-6, stock, bounds, bad_bounds, zmax }
     }
 
-    /// Whether a tool position is worth cutting: its slope is in range and (for rest machining) it touches material.
+    /// Say which boundary sketches were left out.
+    fn note(&self, tp: &mut Toolpath) {
+        if !self.bad_bounds.is_empty() {
+            let ids: Vec<String> = self.bad_bounds.iter().map(|i| i.to_string()).collect();
+            tp.warnings.push(format!("boundary: sketch {} is gone or has no closed shape, so it bounds nothing", ids.join(", ")));
+        }
+        if self.bounds.as_ref().is_some_and(|b| b.is_empty()) {
+            tp.warnings.push("the boundary has no closed shape: nothing is cut".into());
+        }
+    }
+
+    /// Where the tool centre may go, seen from above: `region` cut down to the boundary.
+    fn bounded(&self, region: Shapes) -> Shapes {
+        match &self.bounds {
+            Some(b) => intersection(&region, b),
+            None => region,
+        }
+    }
+
+    /// Whether the tool centre is inside the boundary and the tip under the top.
+    fn within(&self, p: DVec3) -> bool {
+        p.z <= self.zmax + 1e-6 && self.bounds.as_ref().map_or(true, |b| inside(b, [p.x, p.y]))
+    }
+
+    /// Whether a tool position is worth cutting: inside the boundary and under the top, its slope in range and
+    /// (for rest machining) it touches material.
     fn keep(&self, p: DVec3, slope: f64) -> bool {
-        self.wanted(slope) && self.stock.as_ref().map(|(m, lut)| m.engaged(p, self.d.radius(), lut, LUT_STEP) > REST_TOL).unwrap_or(true)
+        self.wanted(slope) && self.within(p) && self.stock.as_ref().map(|(m, lut)| m.engaged(p, self.d.radius(), lut, LUT_STEP) > REST_TOL).unwrap_or(true)
     }
 
     fn at(&self, p: DVec2, s: &mut Scratch) -> (DVec3, f64) {
@@ -781,7 +819,8 @@ impl Fin {
         for run in runs {
             let run = simplify3(&run, 0.002);
             let p0 = run[0];
-            match pb.pos {
+            // a short hop follows the surface, unless that leaves the boundary or goes over the top
+            let hop = match pb.pos {
                 Some(q) if q.truncate().distance(p0.truncate()) <= link && q.z < pb.safe - 1e-6 => {
                     let mut hop: Vec<DVec3> = self.sample(q.truncate(), p0.truncate(), 0.25, &mut s).into_iter().map(|p| p.0).collect();
                     // keep the hop at or above where it starts and ends
@@ -791,12 +830,18 @@ impl Fin {
                     if let Some(l) = hop.last_mut() {
                         l.z = l.z.max(p0.z);
                     }
+                    Some(hop).filter(|h| h.iter().all(|p| self.within(*p)))
+                }
+                _ => None,
+            };
+            match hop {
+                Some(hop) => {
                     for p in simplify3(&hop, 0.002) {
                         pb.cut(p, pb.feed);
                     }
                     pb.cut(p0, pb.feed);
                 }
-                _ => {
+                None => {
                     pb.approach(p0.x, p0.y, self.entry_top(p0));
                     pb.cut(p0, pb.plunge);
                 }
@@ -879,7 +924,8 @@ fn loop_runs(fin: &Fin, pts: Vec<(DVec3, f64)>) -> (Option<Vec<DVec3>>, Vec<Vec<
 pub(crate) fn parallel(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
     let t = pb.tool;
     let fin = Fin::new(ctx, op, t);
-    let region = silhouette(ctx);
+    fin.note(tp);
+    let region = fin.bounded(silhouette(ctx));
     if region.is_empty() {
         tp.warnings.push("nothing to finish".into());
         return;
@@ -945,13 +991,25 @@ fn scan(region: &Shapes, nrm: DVec2, dir: DVec2, s: f64) -> Vec<(f64, f64)> {
 pub(crate) fn waterline(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
     let t = pb.tool;
     let fin = Fin::new(ctx, op, t);
+    fin.note(tp);
     let part = ctx.geo.part;
     let r = fin.d.radius();
     let top = ctx.wz(op.top).unwrap_or(part.hi.z);
     let sd = stepdown(op, t);
     let want = (t.diameter / 12.0).clamp(0.05, 0.4);
     let pad = r + 2.0 * want + 0.5;
-    let (lo, hi) = (part.lo.truncate() - DVec2::splat(pad), part.hi.truncate() + DVec2::splat(pad));
+    let (mut lo, mut hi) = (part.lo.truncate() - DVec2::splat(pad), part.hi.truncate() + DVec2::splat(pad));
+    // a boundary: only its box (the loops are cut to it below)
+    if let Some(b) = fin.bounds.as_ref().filter(|b| !b.is_empty()) {
+        let pts: Vec<DVec2> = flat(b).iter().flat_map(|c| c.iter().map(|p| DVec2::from(*p))).collect();
+        let blo = pts.iter().fold(DVec2::splat(f64::INFINITY), |a, p| a.min(*p)) - DVec2::splat(2.0 * want + 0.5);
+        let bhi = pts.iter().fold(DVec2::splat(f64::NEG_INFINITY), |a, p| a.max(*p)) + DVec2::splat(2.0 * want + 0.5);
+        (lo, hi) = (lo.max(blo), hi.min(bhi));
+    }
+    if lo.x >= hi.x || lo.y >= hi.y {
+        tp.warnings.push("the boundary is off the part: nothing to finish".into());
+        return;
+    }
     let cell = grid_cell(lo, hi, want);
     let below = fin.floor - 1.0;
     let g = drop_grid(&fin.d, lo, hi, cell, below);
@@ -1189,7 +1247,8 @@ fn surface_distance(g: &Grid, mask: &[bool]) -> Vec<f64> {
 pub(crate) fn scallop(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
     let t = pb.tool;
     let fin = Fin::new(ctx, op, t);
-    let region = silhouette(ctx);
+    fin.note(tp);
+    let region = fin.bounded(silhouette(ctx));
     if region.is_empty() {
         tp.warnings.push("nothing to finish".into());
         return;
@@ -1252,7 +1311,8 @@ fn reference_tool(ctx: &Ctx, op: &Operation, t: &Tool) -> Tool {
 pub(crate) fn pencil(ctx: &Ctx, op: &Operation, pb: &mut Pb, tp: &mut Toolpath) {
     let t = pb.tool;
     let fin = Fin::new(ctx, op, t);
-    let region = silhouette(ctx);
+    fin.note(tp);
+    let region = fin.bounded(silhouette(ctx));
     if region.is_empty() {
         tp.warnings.push("nothing to finish".into());
         return;
@@ -2863,6 +2923,62 @@ mod tests {
             let low_on_dome = tp.moves.iter().any(|m| matches!(m, Move::Feed(p, _) if p[2] > 11.0 && p[2] < 15.0));
             assert!(low_on_dome, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_boundary_keeps_the_finish_on_one_feature() {
+        // The dome's plate has steep sides (its edges) the finish would otherwise follow too: a square boundary
+        // round the dome keeps every op's tool centre inside it, and the op still finishes the dome.
+        let mut part = dome();
+        let sq = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![DVec3::new(x0, y0, 0.0), DVec3::new(x1, y0, 0.0), DVec3::new(x1, y1, 0.0), DVec3::new(x0, y1, 0.0)]
+        };
+        part.sketches.push(crate::cam_paths::SketchPaths { id: 9, name: "dome only".into(), paths: vec![(sq(12.0, 2.0, 48.0, 38.0), true)] });
+        for kind in [OpKind::Parallel, OpKind::Waterline, OpKind::Scallop] {
+            let mut c = Cam::default();
+            c.stock.top = 0.0;
+            let t = tool(&mut c, ToolKind::Ball, 6.0);
+            let id = c.add_op(kind, t);
+            if kind == OpKind::Waterline {
+                c.op_mut(id).unwrap().stepdown = Some(1.0);
+            }
+            let free = generate(&c, &part)[0].clone();
+            let outside = |tp: &Toolpath| {
+                tp.moves.iter().filter(|m| matches!(m, Move::Feed(p, _) if p[0] < 12.0 - 1e-6 || p[0] > 48.0 + 1e-6 || p[1] < 2.0 - 1e-6 || p[1] > 38.0 + 1e-6)).count()
+            };
+            assert!(outside(&free) > 0, "{kind:?}: the test needs a finish that goes outside the boundary without one");
+            c.op_mut(id).unwrap().boundary = vec![9];
+            let (s, paths) = sim(&c, &part);
+            let tp = &paths[0];
+            assert!(tp.warnings.is_empty(), "{kind:?}: {:?}", tp.warnings);
+            assert_eq!(outside(tp), 0, "{kind:?}: feed moves outside the boundary");
+            assert!(!s.events.iter().any(|e| e.kind == EventKind::Gouge), "{kind:?}");
+            let low_on_dome = tp.moves.iter().any(|m| matches!(m, Move::Feed(p, _) if p[2] > 11.0 && p[2] < 15.0));
+            assert!(low_on_dome, "{kind:?}: the dome is still finished");
+        }
+        // a boundary sketch that isn't there is said, and bounds nothing
+        let mut c = Cam::default();
+        let t = tool(&mut c, ToolKind::Ball, 6.0);
+        let id = c.add_op(OpKind::Parallel, t);
+        c.op_mut(id).unwrap().boundary = vec![42];
+        let tp = &generate(&c, &part)[0];
+        assert!(tp.warnings.iter().any(|w| w.contains("boundary: sketch 42")), "{:?}", tp.warnings);
+    }
+
+    #[test]
+    fn parallel_finishing_keeps_under_its_top() {
+        let part = dome();
+        let mut c = Cam::default();
+        let t = tool(&mut c, ToolKind::Ball, 6.0);
+        let id = c.add_op(OpKind::Parallel, t);
+        // top is in work Z; the moves are in setup Z
+        let oz = crate::cam_paths::work_origin(&c, &part).z;
+        c.op_mut(id).unwrap().top = Some(20.0 - oz);
+        let tp = &generate(&c, &part)[0];
+        let feeds: Vec<[f64; 3]> = tp.moves.iter().filter_map(|m| if let Move::Feed(p, _) = m { Some(*p) } else { None }).collect();
+        assert!(feeds.len() > 50);
+        let top = feeds.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(top <= 20.0 + 1e-6, "cut at Z{top}");
     }
 
     #[test]
