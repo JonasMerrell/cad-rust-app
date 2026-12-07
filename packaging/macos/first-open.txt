@@ -1,0 +1,24 @@
+Opening rCAD the first time
+
+1. Drag rCAD to the Applications folder, then open it.
+
+2. rCAD isn't signed by an Apple developer account, so macOS says
+   "Apple could not verify rCAD is free of malware". Click Done.
+
+3. Allow it once:
+
+   macOS 15 (Sequoia) and later:
+     Open System Settings > Privacy & Security, scroll down to
+     "rCAD" was blocked to protect your Mac, click Open Anyway and
+     enter your password.
+
+   macOS 14 and earlier:
+     Control-click rCAD in Applications, choose Open, then Open again.
+
+   Or, in Terminal:
+     xattr -dr com.apple.quarantine /Applications/rCAD.app
+
+After that rCAD opens normally, until you install a newer version.
+
+To run rcad from a terminal too:
+  sudo ln -sf /Applications/rCAD.app/Contents/MacOS/rcad /usr/local/bin/rcad

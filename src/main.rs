@@ -157,6 +157,8 @@ fn usage(prog: &str) -> String {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    extend_path_macos();
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().and_then(|a| std::path::Path::new(a).file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "rcad".into());
     #[cfg(windows)]
@@ -256,6 +258,42 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("rCAD", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}
+
+/// rCAD.app started from the Finder or the Dock gets only /usr/bin:/bin:/usr/sbin:/sbin, where git, gh,
+/// claude and slicers installed by Homebrew or their own installers aren't. Add the places a login shell
+/// would have, after the ones already there. Called first thing, before any other thread exists.
+#[cfg(target_os = "macos")]
+fn extend_path_macos() {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    // what path_helper reads for login shells
+    let mut more: Vec<PathBuf> = vec![];
+    let mut lists = vec![PathBuf::from("/etc/paths")];
+    let mut extra: Vec<PathBuf> = std::fs::read_dir("/etc/paths.d").into_iter().flatten().flatten().map(|e| e.path()).collect();
+    extra.sort();
+    lists.extend(extra);
+    for f in lists {
+        if let Ok(text) = std::fs::read_to_string(&f) {
+            more.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(PathBuf::from));
+        }
+    }
+    more.extend(["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"].map(PathBuf::from));
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        more.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
+    }
+    let before = dirs.len();
+    for d in more {
+        if !dirs.contains(&d) && d.is_dir() {
+            dirs.push(d);
+        }
+    }
+    if dirs.len() > before {
+        if let Ok(p) = std::env::join_paths(dirs) {
+            // SAFETY: no other thread is running yet
+            unsafe { std::env::set_var("PATH", p) };
+        }
+    }
 }
 
 /// The window/taskbar icon: the sketched "r" alone, since title bars and taskbars show it at 16-32 px where
