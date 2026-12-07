@@ -345,7 +345,7 @@ pub fn section_ui(app: &mut App, ui: &mut Ui, ai: usize) {
         // transport
         ui.horizontal(|ui| {
             let (icon, label) = if st.playing { ("pause", "Pause") } else { ("play", "Play") };
-            if ui.add(egui::Button::image_and_text(crate::icons::image(icon, 13.0).tint(theme::text()), label)).clicked() {
+            if ui.add(egui::Button::image_and_text(crate::icons::image(icon, 13.0).tint(theme::icon()), label)).clicked() {
                 if !st.playing {
                     if anims[k].repeat == Repeat::Once && st.t >= dur - 1e-9 {
                         st.t = 0.0;

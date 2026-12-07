@@ -314,10 +314,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.set_width(if phone { rect.width() - 20.0 } else { 300.0 });
                 ui.horizontal(|ui| {
-                    ui.add(icons::image(kind, 18.0).tint(theme::text()));
+                    ui.add(icons::image(kind, 18.0).tint(theme::icon()));
                     ui.label(RichText::new(&name).family(theme::medium()).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::image(icons::image("close", 16.0).tint(theme::text()))).on_hover_text("Cancel (Esc)").clicked() {
+                        if ui.add(egui::Button::image(icons::image("close", 16.0).tint(theme::icon()))).on_hover_text("Cancel (Esc)").clicked() {
                             cancel = true;
                         }
                         if ui.add(egui::Button::image(icons::image("check", 16.0).tint(theme::ok_green()))).on_hover_text("OK (Enter)").clicked() {

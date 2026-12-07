@@ -2929,12 +2929,12 @@ fn build_scene(app: &App) -> SceneData {
         } else if sel == Some(tp.op) {
             rgba(theme::accent(), 1.0)
         } else if on {
-            rgba(Color32::from_rgb(0x2f, 0x6f, 0xe0), 0.95)
+            rgba(vp::tp_cut(), 0.95)
         } else {
             rgba(theme::muted(), 0.45)
         };
-        let plunge_col = rgba(Color32::from_rgb(0x1f, 0xb3, 0x4a), if on { 0.95 } else { 0.4 });
-        let rapid_col = rgba(Color32::from_rgb(0xf5, 0xc5, 0x18), if on { 0.95 } else { 0.35 });
+        let plunge_col = rgba(vp::tp_plunge(), if on { 0.95 } else { 0.4 });
+        let rapid_col = rgba(vp::tp_rapid(), if on { 0.95 } else { 0.35 });
         let plunge = c.tool(tp.tool).map(|t| t.plunge_feed).unwrap_or(-1.0);
         let mut prev: Option<DVec3> = None;
         for (i, m) in tp.moves.iter().enumerate() {
@@ -3151,14 +3151,14 @@ pub fn viewport(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 let total = app.cam.sim.as_ref().map(|s| s.total()).unwrap_or(0);
                 let icon = if app.cam.playing { "pause" } else { "camSim" };
-                if ui.add(egui::Button::image(icons::image(icon, 16.0).tint(theme::text()))).on_hover_text(if app.cam.playing { "Pause" } else { "Play the simulation" }).clicked()
+                if ui.add(egui::Button::image(icons::image(icon, 16.0).tint(theme::icon()))).on_hover_text(if app.cam.playing { "Pause" } else { "Play the simulation" }).clicked()
                 {
                     app.cam.playing = !app.cam.playing;
                     if app.cam.playing && app.cam.sim.as_ref().map(|s| s.done >= s.total()).unwrap_or(false) {
                         app.cam.sim_target = 0;
                     }
                 }
-                if ui.add(egui::Button::image(icons::image("rollback", 14.0).tint(theme::text())).frame(false)).on_hover_text("Back to the start").clicked() {
+                if ui.add(egui::Button::image(icons::image("rollback", 14.0).tint(theme::icon())).frame(false)).on_hover_text("Back to the start").clicked() {
                     app.cam.sim_target = 0;
                     app.cam.playing = false;
                 }

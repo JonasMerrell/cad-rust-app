@@ -496,11 +496,11 @@ fn window(app: &mut App, ctx: &egui::Context) {
                 if busy_folder {
                     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     ui.label(RichText::new("The folder holds other files too, so a folder of its own keeps the project's history to itself.").color(theme::muted()));
-                    if ui.add(egui::Button::image_and_text(icons::image("folder", 15.0).tint(theme::text()), format!("Move into a folder “{name}” and track it"))).clicked() {
+                    if ui.add(egui::Button::image_and_text(icons::image("folder", 15.0).tint(theme::icon()), format!("Move into a folder “{name}” and track it"))).clicked() {
                         act = Some(Act::TrackInFolder);
                     }
                 }
-                if ui.add(egui::Button::image_and_text(icons::image("branch", 15.0).tint(theme::text()), if busy_folder { "Track it where it is" } else { "Track changes with git" })).clicked() {
+                if ui.add(egui::Button::image_and_text(icons::image("branch", 15.0).tint(theme::icon()), if busy_folder { "Track it where it is" } else { "Track changes with git" })).clicked() {
                     act = Some(Act::Track);
                 }
                 note_ui(ui, &v.note);

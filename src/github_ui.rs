@@ -256,7 +256,7 @@ fn account_window(app: &mut App, ctx: &egui::Context) {
                         ui.label(RichText::new(&d.code.user_code).monospace().size(24.0).strong());
                     });
                     ui.vertical(|ui| {
-                        if ui.add(egui::Button::image_and_text(icons::image("copy", 14.0).tint(theme::text()), "Copy code")).clicked() {
+                        if ui.add(egui::Button::image_and_text(icons::image("copy", 14.0).tint(theme::icon()), "Copy code")).clicked() {
                             ui.ctx().copy_text(d.code.user_code.clone());
                         }
                         if ui.button("Open GitHub").clicked() {

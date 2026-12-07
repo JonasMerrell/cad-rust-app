@@ -28,6 +28,8 @@ enum Action {
     Run(fn(&mut App)),
     /// Open page i of the web pages list.
     Web(usize),
+    /// Switch to theme i of `theme::themes()`.
+    Theme(usize),
 }
 
 #[derive(Clone)]
@@ -341,6 +343,9 @@ fn commands(app: &App) -> Vec<Cmd> {
     v.push(cmd("Keyboard shortcuts", "Help", "keyboard", Some("F1"), "keys help hotkeys list", Action::Run(|a| a.session.show_shortcuts = true)));
     v.push(cmd("New document", "File", "file", Some("Ctrl+N"), "new part blank start", Action::Run(|a| a.guard(crate::session::Pending::New))));
     v.push(cmd("Version control (git)", "File", "branch", None, "git github history commit push pull track changes versions repository", Action::Run(crate::vcs_ui::toggle)));
+    for (i, t) in crate::theme::themes().iter().enumerate() {
+        v.push(cmd(format!("Theme: {}", t.name), "Theme", "palette", None, "theme colours appearance look style dark light", Action::Theme(i)));
+    }
     for (i, p) in app.web.list().iter().enumerate() {
         v.push(cmd(format!("Open {}", p.name), "Web", "globe", None, "web page browser mainsail fluidd klipper printer cnc machine webcam status", Action::Web(i)));
     }
@@ -538,7 +543,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     let sel = k == app.palette.sel;
                     let resp = ui
                         .horizontal(|ui| {
-                            ui.add(crate::icons::image(&c.icon, 16.0).tint(theme::text()));
+                            ui.add(crate::icons::image(&c.icon, 16.0).tint(theme::icon()));
                             let b = ui.add(egui::Button::selectable(sel, RichText::new(&c.label).size(13.0)));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if let Some(k) = &c.keys {
@@ -592,6 +597,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             Action::Tab(t) => app.switch_tab(t),
             Action::Run(f) => f(app),
             Action::Web(i) => crate::web_pages::open_index(app, i),
+            Action::Theme(i) => app.session.pick_theme = Some(i),
         }
         app.scene_dirty = true;
     } else if close {

@@ -291,7 +291,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new("rCAD").family(theme::medium()).size(15.0).color(theme::text()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (icon, tip) = if app.dark { ("sun", "Switch to light mode") } else { ("moon", "Switch to dark mode") };
-                if ui.add(egui::Button::image(icons::image(icon, 17.0).tint(theme::text()))).on_hover_text(tip).clicked() {
+                if ui.add(egui::Button::image(icons::image(icon, 17.0).tint(theme::icon()))).on_hover_text(tip).clicked() {
                     app.set_dark(ui.ctx(), !app.dark);
                 }
                 crate::github_ui::chip(app, ui);
@@ -500,7 +500,7 @@ fn grid(app: &mut App, ui: &mut Ui, list: &[Recent], width: f32, action: &mut Op
                 if hovered || x_resp.hovered() || !exists {
                     let p = ui.painter();
                     p.circle_filled(x_rect.center(), 11.0, if x_resp.hovered() { theme::panel_2() } else { theme::panel() });
-                    icons::image("close", 13.0).tint(theme::text()).paint_at(ui, x_rect.shrink(5.5));
+                    icons::image("close", 13.0).tint(theme::icon()).paint_at(ui, x_rect.shrink(5.5));
                 }
                 if x_resp.on_hover_text("Remove from recent").clicked() {
                     *action = Some(Action::Forget(r.path.clone()));

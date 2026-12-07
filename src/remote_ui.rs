@@ -762,7 +762,7 @@ fn open_button(ui: &mut egui::Ui, d: &RemoteDoc, st: &RowState, picked: &mut Pic
 /// A document: its name (and where it is, in a search), when it changed, and Open.
 fn doc_row(ui: &mut egui::Ui, d: &RemoteDoc, with_place: bool, st: &RowState, picked: &mut Picked) {
     ui.horizontal(|ui| {
-        ui.add(icons::image("partStudio", 15.0).tint(theme::text()));
+        ui.add(icons::image("partStudio", 15.0).tint(theme::icon()));
         let name = ui.add(egui::Label::new(RichText::new(&d.name).color(theme::text())).sense(egui::Sense::click()));
         if name.on_hover_text("Double-click to open").double_clicked() && st.opening.is_none() {
             picked.open = Some(d.clone());
