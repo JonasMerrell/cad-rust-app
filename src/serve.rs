@@ -19,8 +19,10 @@
 //!     GET  /api/doc/<id>/content              the document, with its sha256 as ETag (If-None-Match: 304)
 //!     PUT  /api/doc/<id>/content              If-Match "<etag>" (412 when it changed here since), If-Match: *,
 //!                                             or ?copy=<name> for a new document beside it
-//!     GET  /api/doc/<id>/files                its chats and its folder's build cache entries
+//!     GET  /api/doc/<id>/files                its chats and its folder's cache entries (`cache_sync`)
 //!     GET  /api/doc/<id>/files/<dir>/<file>   one of those; PUT a chat (If-Match, or If-None-Match: * for a new one)
+//!     GET  /api/doc/<id>/files/.rcad-cache/[<kind>/]<key>.<ext>
+//!                                             a cache entry; PUT a new one (If-None-Match: *; checked, never replaced)
 //!
 //! Projects can be kept in folders (`CNC/Spindle mount/Spindle mount.json`). A folder that holds a
 //! document itself, or is a git repository, is a project, and everything below it belongs to it;
@@ -323,7 +325,6 @@ fn side_name_ok(dir: &str, name: &str) -> bool {
             let stem = name.strip_suffix(".json").map(|s| s.strip_suffix(".context").unwrap_or(s));
             stem.is_some_and(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         }
-        ".rcad-cache" => name.strip_suffix(".json.gz").is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
         _ => false,
     }
 }
@@ -495,6 +496,18 @@ impl Server {
                 Some(f) => self.send_tagged(rq, f),
                 None => err(404, "no such file"),
             },
+            ["api", "doc", id, "files", rest @ ..] if rest.first() == Some(&crate::cache_sync::DIR) => {
+                let rel = rest.join("/");
+                match self.resolve(id).and_then(|d| crate::cache_sync::file_in(d.parent()?, &rel)) {
+                    Some(f) if f.is_file() => {
+                        // the entries used go last when the folder is trimmed
+                        crate::cache_sync::touch(&f);
+                        let tag = rest.last().unwrap_or(&"").to_string();
+                        (200, Body::File(f, tag))
+                    }
+                    _ => err(404, "no such file"),
+                }
+            }
             ["api", "doc", id, "files", dir, name] => match self.resolve(id).and_then(|d| self.side_file(&d, dir, name)) {
                 Some(f) if f.is_file() => self.send_tagged(rq, f),
                 _ => err(404, "no such file"),
@@ -516,6 +529,11 @@ impl Server {
     }
 
     fn put(&self, rq: &mut Request, p: &[&str], q: &HashMap<String, String>) -> Res {
+        if let ["api", "doc", id, "files", rest @ ..] = p {
+            if rest.first() == Some(&crate::cache_sync::DIR) {
+                return self.put_cache(rq, id, &rest.join("/"));
+            }
+        }
         let (id, side) = match p {
             ["api", "doc", id, "content"] => (*id, None),
             ["api", "doc", id, "files", dir, name] => (*id, Some((*dir, *name))),
@@ -538,9 +556,6 @@ impl Server {
                 None => return err(400, "that file can't be written"),
             },
         };
-        if side.is_some_and(|(d, _)| d == crate::build_cache::DIR) {
-            return err(400, "the build cache is rebuilt here, not uploaded");
-        }
         let bytes = match read_body(rq, MAX_UPLOAD) {
             Ok(b) if b.len() == n => b,
             Ok(b) => return err(400, format!("short body {}/{n}", b.len())),
@@ -1077,8 +1092,8 @@ impl Server {
 
     // ---------------------------------------------------------------- side files
 
-    /// One of a document's own files (`.rcad-chats/<name>` or `.rcad-cache/<name>` in its folder),
-    /// or None: nothing else is reachable.
+    /// One of a document's own chat files (`.rcad-chats/<name>` in its folder), or None: nothing
+    /// else is reachable (cache entries go through `cache_sync`).
     fn side_file(&self, doc: &Path, dir: &str, name: &str) -> Option<PathBuf> {
         if !side_name_ok(dir, name) {
             return None;
@@ -1095,7 +1110,7 @@ impl Server {
         let Some(doc) = self.resolve(id) else { return err(404, "no such document") };
         let chats = chat_ids(&doc);
         let mut out = vec![];
-        for dir in [crate::claude_chats::DIR, crate::build_cache::DIR] {
+        for dir in [crate::claude_chats::DIR] {
             let Ok(rd) = std::fs::read_dir(doc.parent().unwrap().join(dir)) else { continue };
             let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             names.sort();
@@ -1111,7 +1126,54 @@ impl Server {
                 }
             }
         }
+        // cache entries are named by their content's key: no etag to work out
+        let mut cached = crate::cache_sync::entries(&doc.parent().unwrap().join(crate::cache_sync::DIR));
+        cached.sort();
+        for (rel, _, size, modified) in cached {
+            let modified = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            out.push(json!({"path": rel, "size": size, "modified": modified, "etag": null}));
+        }
         ok(json!({"files": out}))
+    }
+
+    /// Take a cache entry another computer made (`cache_sync`): only a new one, only a valid one.
+    fn put_cache(&self, rq: &mut Request, id: &str, rel: &str) -> Res {
+        if !crate::cache_sync::is_entry(rel) {
+            return err(400, "that file can't be written");
+        }
+        if get_header(rq, "If-None-Match").map(|v| v.trim()) != Some("*") {
+            return err(428, "cache entries are only ever added (If-None-Match: *)");
+        }
+        let n = rq.body_length().unwrap_or(0);
+        if n == 0 || n as u64 > crate::cache_sync::MAX_ENTRY {
+            return err(if n > 0 { 413 } else { 411 }, "bad size");
+        }
+        let Some(doc) = self.resolve(id) else { return err(404, "no such document") };
+        let folder = doc.parent().unwrap().to_path_buf();
+        let Some(target) = crate::cache_sync::file_in(&folder, rel) else { return err(400, "that file can't be written") };
+        if target.exists() {
+            return (412, Body::Json(json!({"error": "that entry is here already"})));
+        }
+        let bytes = match read_body(rq, n) {
+            Ok(b) if b.len() == n => b,
+            Ok(b) => return err(400, format!("short body {}/{n}", b.len())),
+            Err(e) => return err(400, e),
+        };
+        if let Some(e) = crate::cache_sync::check(rel, &bytes) {
+            return err(400, e);
+        }
+        let added = {
+            let _g = self.write_lock.lock().unwrap();
+            match crate::cache_sync::write(&target, &bytes) {
+                Ok(a) => a,
+                Err(e) => return err(507, format!("can't write it: {e}")),
+            }
+        };
+        if !added {
+            return (412, Body::Json(json!({"error": "that entry is here already"})));
+        }
+        crate::cache_sync::trim(&folder.join(crate::cache_sync::DIR), crate::cache_sync::FOLDER_LIMIT);
+        ok(json!({"ok": true, "size": bytes.len()}))
     }
 
     /// Chats stay out of version control (as the editor keeps them).
@@ -1401,6 +1463,48 @@ mod tests {
         let again = Server::new(vec![r.dir.join("projects")], "t".into(), None);
         assert!(again.resolve(&old).is_some_and(|p| p.ends_with("Machining/bracket/bracket.json")));
         assert_eq!(list()["projects"].as_array().unwrap().iter().find(|p| p["name"] == "bracket").unwrap()["folder"], "Machining");
+    }
+
+    #[test]
+    fn cache_entries_go_both_ways() {
+        use std::io::Write;
+        let r = start("cache");
+        let c = client(&r);
+        let id = make_id(0, "bracket/bracket.json");
+        let gz = |b: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            e.write_all(b).unwrap();
+            e.finish().unwrap()
+        };
+        let mut sim = b"RCADSIM1".to_vec();
+        sim.extend(0xabu64.to_le_bytes());
+        sim.extend([7; 100]);
+        let (rel, bytes) = (".rcad-cache/cam-sim/00000000000000ab.sim.gz", gz(&sim));
+        // a new entry is taken, and kept where the editor's caches look for it
+        c.put(&id, Some(rel), &bytes, "").unwrap();
+        assert_eq!(std::fs::read(r.dir.join("projects/bracket").join(rel)).unwrap(), bytes);
+        assert!(r.dir.join("projects/bracket/.rcad-cache/.gitignore").is_file());
+        // but never replaced, and only as a new one
+        assert!(matches!(c.put(&id, Some(rel), &gz(b"other"), ""), Err(SaveError::Stale(_))));
+        assert!(c.put(&id, Some(rel), &bytes, "*").is_err());
+        // only what its name says it is
+        assert!(c.put(&id, Some(".rcad-cache/cam-sim/00000000000000ac.sim.gz"), &bytes, "").is_err());
+        assert!(c.put(&id, Some(".rcad-cache/cam-build/00000000000000ab.build.gz"), &bytes, "").is_err());
+        assert!(c.put(&id, Some(".rcad-cache/00000000000000ab.part.gz"), &sim, "").is_err());
+        assert!(c.put(&id, Some(".rcad-cache/00000000000000ab.json.gz"), &gz(b"{\"bodies\": []}"), "").is_err(), "the old format isn't taken");
+        let mut part = b"RCADPRT1".to_vec();
+        part.extend(0xabu64.to_le_bytes());
+        c.put(&id, Some(".rcad-cache/00000000000000ab.part.gz"), &gz(&part), "").unwrap();
+        // and nowhere else
+        for bad in [".rcad-cache/cam-sim/../../x.sim.gz", ".rcad-cache/cam-sim/x/00000000000000ab.sim.gz", ".rcad-cache/notes.txt", ".rcad-cache/.gitignore"] {
+            assert!(c.put(&id, Some(bad), &bytes, "").is_err(), "{bad}");
+        }
+        assert!(!r.dir.join("x.sim.gz").exists() && !r.dir.join("projects/x.sim.gz").exists());
+        // listed and served to the next computer
+        let files: Vec<String> = c.files(&id).unwrap().into_iter().map(|f| f.path).filter(|p| p.starts_with(".rcad-cache")).collect();
+        assert_eq!(files, [".rcad-cache/00000000000000ab.part.gz", rel]);
+        assert_eq!(c.file(&id, rel).unwrap(), bytes);
+        assert!(c.file(&id, ".rcad-cache/cam-sim/00000000000000ac.sim.gz").is_err());
     }
 
     #[test]

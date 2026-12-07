@@ -4,6 +4,7 @@ A stub `rcad` stands in for the real program: `run` writes the files a script as
 prints the JSON lines `rcad chat` prints and saves a chat like src/claude_chats.rs does.
 """
 import base64
+import gzip
 import http.client
 import json
 import os
@@ -838,13 +839,13 @@ class ProjectsTest(unittest.TestCase):
         # another document's chat in the same folder isn't listed
         with open(os.path.join(folder, ".rcad-chats", "c9.json"), "w") as f:
             json.dump({"id": "c9", "document": "other.json", "lines": []}, f)
-        with open(os.path.join(folder, ".rcad-cache", "00000000000000ab.json.gz"), "wb") as f:
+        with open(os.path.join(folder, ".rcad-cache", "00000000000000ab.part.gz"), "wb") as f:
             f.write(b"\x1f\x8bcache")
         st, res = self.req("GET", f"/api/doc/{d['id']}/files")
         self.assertEqual(st, 200)
         self.assertEqual(sorted(x["path"] for x in res["files"]),
-                         [".rcad-cache/00000000000000ab.json.gz", ".rcad-chats/c1.context.json", ".rcad-chats/c1.json"])
-        st, hdr, body = self.raw("GET", f"/api/doc/{d['id']}/files/.rcad-cache/00000000000000ab.json.gz")
+                         [".rcad-cache/00000000000000ab.part.gz", ".rcad-chats/c1.context.json", ".rcad-chats/c1.json"])
+        st, hdr, body = self.raw("GET", f"/api/doc/{d['id']}/files/.rcad-cache/00000000000000ab.part.gz")
         self.assertEqual((st, body), (200, b"\x1f\x8bcache"))
         st, hdr, body = self.raw("GET", f"/api/doc/{d['id']}/files/.rcad-chats/c1.json")
         tag = hdr["ETag"].strip('"')
@@ -860,8 +861,50 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(self.raw("PUT", f"/api/doc/{d['id']}/files/.rcad-chats/c2.json", c2, {"If-None-Match": "*"})[0], 200)
         other = json.dumps({"id": "c3", "document": "other.json", "lines": []}).encode()
         self.assertEqual(self.raw("PUT", f"/api/doc/{d['id']}/files/.rcad-chats/c3.json", other, {"If-None-Match": "*"})[0], 400)
-        # the build cache is read only
-        self.assertEqual(self.raw("PUT", f"/api/doc/{d['id']}/files/.rcad-cache/00000000000000ab.json.gz", b"x", {"If-Match": "*"})[0], 400)
+        # cache entries are only ever added (If-None-Match: *), and only when they are what their name says
+        self.assertEqual(self.raw("PUT", f"/api/doc/{d['id']}/files/.rcad-cache/00000000000000ab.part.gz", b"x", {"If-Match": "*"})[0], 428)
+
+    def test_cache_entries_go_both_ways(self):
+        d = self.bracket()
+        folder = os.path.join(self.projects_dir, "Bracket")
+        url = f"/api/doc/{d['id']}/files/"
+        sim = gzip.compress(b"RCADSIM1" + (0xab).to_bytes(8, "little") + b"\x07" * 100)
+        rel = ".rcad-cache/cam-sim/00000000000000ab.sim.gz"
+        new = {"If-None-Match": "*"}
+        self.assertEqual(self.raw("PUT", url + rel, sim, new)[0], 200)
+        self.assertEqual(open(os.path.join(folder, rel), "rb").read(), sim)
+        self.assertTrue(os.path.isfile(os.path.join(folder, ".rcad-cache", ".gitignore")))
+        self.assertTrue(os.path.isfile(os.path.join(folder, ".rcad-cache", "cam-sim", ".gitignore")))
+        # never replaced, only added
+        self.assertEqual(self.raw("PUT", url + rel, gzip.compress(b"other"), new)[0], 412)
+        self.assertEqual(self.raw("PUT", url + rel, sim, {"If-Match": "*"})[0], 428)
+        self.assertEqual(open(os.path.join(folder, rel), "rb").read(), sim)
+        # only what its name says it is
+        for bad_rel, body in [(".rcad-cache/cam-sim/00000000000000ac.sim.gz", sim), (".rcad-cache/cam-build/00000000000000ab.build.gz", sim),
+                              (".rcad-cache/00000000000000ab.part.gz", sim), (".rcad-cache/00000000000000ab.json.gz", gzip.compress(b"{}")),
+                              (".rcad-cache/cam-ops/00000000000000ab.state.gz", b"\x1f\x8b\x08junk")]:
+            self.assertIn(self.raw("PUT", url + bad_rel, body, new)[0], (400, 404), bad_rel)
+            self.assertFalse(os.path.exists(os.path.join(folder, bad_rel)), bad_rel)
+        moves = gzip.compress(b"RCADMVS1" + (0xab).to_bytes(8, "little"))
+        self.assertEqual(self.raw("PUT", url + ".rcad-cache/cam-ops/00000000000000ab.state.gz", moves, new)[0], 200)
+        self.assertEqual(self.raw("PUT", url + ".rcad-cache/00000000000000ab.part.gz", gzip.compress(b"RCADPRT1" + (0xab).to_bytes(8, "little")), new)[0], 200)
+        # and nowhere else
+        for bad_rel in [".rcad-cache/cam-sim/..%2F..%2Fx.sim.gz", ".rcad-cache/cam-sim/x/00000000000000ab.sim.gz", ".rcad-cache/notes.txt",
+                        ".rcad-cache/cam-x/00000000000000ab.sim.gz", ".rcad-cache/.gitignore"]:
+            self.assertIn(self.raw("PUT", url + bad_rel, sim, new)[0], (400, 404), bad_rel)
+        # listed (no etag to work out) and served to the next computer
+        st, res = self.req("GET", f"/api/doc/{d['id']}/files")
+        self.assertEqual(sorted(x["path"] for x in res["files"] if x["path"].startswith(".rcad-cache")),
+                         [".rcad-cache/00000000000000ab.part.gz", ".rcad-cache/cam-ops/00000000000000ab.state.gz", rel])
+        st, hdr, body = self.raw("GET", url + rel)
+        self.assertEqual((st, body), (200, sim))
+        self.assertEqual(self.raw("GET", url + ".rcad-cache/cam-sim/00000000000000ac.sim.gz")[0], 404)
+        # the folder is trimmed, least recently used first
+        old = time.time() - 3600
+        os.utime(os.path.join(folder, ".rcad-cache", "00000000000000ab.part.gz"), (old, old))
+        rp.trim_cache(folder, len(sim) + len(moves))
+        self.assertFalse(os.path.exists(os.path.join(folder, ".rcad-cache", "00000000000000ab.part.gz")))
+        self.assertTrue(os.path.exists(os.path.join(folder, rel)))
 
     def test_file_paths_stay_inside_the_document_folder(self):
         d = self.bracket()

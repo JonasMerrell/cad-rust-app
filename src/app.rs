@@ -1300,13 +1300,15 @@ impl App {
                     self.errors = r.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect();
                     // keep sketch frames in the document in sync (not an undoable edit, nor an unsaved change)
                     let clean = self.content_hash() == self.session.saved_hash;
+                    // (whether this is the build of the document as it is, before the frames move: a frame
+                    // built again can differ in its last bit)
+                    let built_from = r.key != 0 && r.key == self.cur_cache_key();
                     for f in &mut self.doc.features {
                         if let (Op::Sketch { frame, .. }, Some(fr)) = (&mut f.op, r.frames.get(&f.id)) {
                             *frame = *fr;
                         }
                     }
                     // and the persistent names of picked faces and edges (neither)
-                    let built_from = r.key != 0 && r.key == self.cur_cache_key();
                     self.doc.apply_ref_updates(&r.refs);
                     if built_from {
                         // the frames and names just taken in come from this very geometry: it is the
