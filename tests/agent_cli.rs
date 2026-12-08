@@ -25,7 +25,7 @@ fn version_and_usage() {
     assert!(String::from_utf8_lossy(&o.stdout).contains(env!("CARGO_PKG_VERSION")));
     let o = Command::new(exe()).arg("--help").output().unwrap();
     assert!(o.status.success());
-    assert!(String::from_utf8_lossy(&o.stdout).contains("run [--stop-on-error] script.json"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("run [--stop-on-error] [--defer] [--no-parts] script.json"));
     let o = Command::new(exe()).arg("--bogus").output().unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown option --bogus"));
@@ -583,5 +583,85 @@ fn the_kernel_worker_ends_with_its_parent() {
     while Path::new(&format!("/proc/{worker}")).exists() && std::fs::read_to_string(format!("/proc/{worker}/stat")).map(|s| !s.contains(") Z ")).unwrap_or(false) {
         assert!(start.elapsed().as_secs() < 5, "the kernel worker {worker} outlived its parent");
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `n` separate cylinders, three calls each (the VTOL report's scaling repro), with a list_geometry
+/// after the first half, which reads the built parts.
+fn cylinders_script(n: usize, check_halfway: bool) -> Value {
+    let mut steps = vec![json!({"tool": "new_document", "args": {"units": "mm"}})];
+    for i in 0..n {
+        steps.push(json!({"tool": "create_sketch", "args": {"plane": "top"}}));
+        steps.push(json!({"tool": "sketch_add", "args": {"sketch_id": 2 * i + 1, "items": [{"type": "circle", "center": [i * 5, 0], "radius": 1.5}]}}));
+        steps.push(json!({"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 2 * i + 1}], "depth": "10", "op": "new"}}}));
+        if check_halfway && i == n / 2 {
+            steps.push(json!({"tool": "list_geometry", "args": {"type": "faces", "normal": [0, 0, 1]}}));
+        }
+    }
+    Value::Array(steps)
+}
+
+/// `run --defer` builds only where a call reads the parts and at the end, and ends with the same parts
+/// as building after every call; `--no-parts` leaves the parts lists out.
+#[test]
+fn deferred_builds_give_the_same_parts() {
+    let dir = scratch("defer");
+    std::fs::write(dir.join("cyl.json"), cylinders_script(20, true).to_string()).unwrap();
+    let (code, every) = run_within(&dir, &["cyl.json"], &[], 120);
+    assert_eq!(code, Some(0));
+    let (code, deferred) = run_within(&dir, &["--defer", "cyl.json"], &[], 120);
+    assert_eq!(code, Some(0));
+    let builds: Vec<&Value> = deferred.iter().filter(|l| l["tool"] == json!("(build)")).collect();
+    assert_eq!(builds.len(), 2, "one before list_geometry, one at the end");
+    assert_eq!(deferred[3]["result"]["deferred"], json!(true), "{}", deferred[3]);
+    // list_geometry saw the eleven parts built so far, as without --defer
+    let faces = |ls: &[Value]| ls.iter().find(|l| l["tool"] == json!("list_geometry")).unwrap()["result"]["bodies"].as_array().unwrap().len();
+    assert_eq!(faces(&deferred), faces(&every));
+    assert_eq!(deferred.last().unwrap()["result"]["parts"], every.last().unwrap()["result"]["parts"]);
+    let (_, brief) = run_within(&dir, &["--defer", "--no-parts", "cyl.json"], &[], 120);
+    let last = &brief.last().unwrap()["result"];
+    assert!(last.get("parts").is_none() && last["part_count"] == json!(20), "{last}");
+}
+
+/// The batch tool: one build for many calls, and a feature the batch leaves failing is reported.
+#[test]
+fn batch_builds_once_and_reports_failing_features() {
+    let dir = scratch("batch");
+    let mut m = Mcp::start(&dir);
+    m.req("initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}}));
+    assert!(!m.call("new_document", json!({})).0);
+    let calls: Vec<Value> = cylinders_script(5, false).as_array().unwrap()[1..].to_vec();
+    let (err, text) = m.call("batch", json!({"calls": calls}));
+    assert!(!err, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["parts"].as_array().unwrap().len(), 5, "{v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 15);
+    assert_eq!(v["results"][2]["result"]["deferred"], json!(true));
+    // a fillet far too big for its edges: the batch's result says so
+    let (err, text) = m.call("batch", json!({"parts": false, "calls": [
+        {"tool": "add_feature", "args": {"kind": "fillet", "params": {"edges": [{"kind": "face", "point": [0, 0, 10], "normal": [0, 0, 1]}], "radius": 50}}},
+    ]}));
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert!(err && v["ok"] == json!(false) && v["new_errors"][0]["name"] == json!("Fillet 1"), "{v}");
+    assert!(v.get("parts").is_none() && v["part_count"] == json!(5), "{v}");
+}
+
+/// Time the scaling repro (60, 120, 240 cylinders) with and without --defer:
+/// `cargo test --release --test agent_cli scaling_bench -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn scaling_bench() {
+    let dir = scratch("bench");
+    for n in [60, 120, 240] {
+        std::fs::write(dir.join(format!("s{n}.json")), cylinders_script(n, false).to_string()).unwrap();
+        for flags in [vec![], vec!["--defer"]] {
+            let t = std::time::Instant::now();
+            let mut args = flags.clone();
+            let f = format!("s{n}.json");
+            args.push(&f);
+            let (code, _) = run_within(&dir, &args, &[], 1200);
+            assert_eq!(code, Some(0));
+            println!("{n} bodies {flags:?}: {:.1} s", t.elapsed().as_secs_f64());
+        }
     }
 }

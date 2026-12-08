@@ -10,6 +10,12 @@ Agents can drive it in two ways:
   and prints one JSON result per line. This suits agents without MCP and CI.
   A failed step prints an `error` and makes the exit status 1; with
   `rcad run --stop-on-error script.json` the run stops at the first one.
+  For long scripts, `--defer` builds the Part Studio only before a call that
+  reads the geometry (list_geometry, render, set_parts, a sketch on a plane
+  feature, …) and at the end, printed as a step with tool `(build)`, instead
+  of after every call; `--no-parts` leaves the parts list out of each result
+  (`part_count` instead). Over MCP the `batch` tool does the same for a list
+  of calls.
 
 Files saved with `save_document` open in the GUI (`rcad part.json`).
 

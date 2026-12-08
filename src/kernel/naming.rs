@@ -64,6 +64,9 @@ pub struct Surf {
     pub at: DVec3,
     /// Outward normal at `at`.
     normal: DVec3,
+    /// A box around the face (its display triangles', grown a little).
+    lo: DVec3,
+    hi: DVec3,
 }
 
 fn tri_area(t: &[DVec3; 3]) -> f64 {
@@ -76,7 +79,14 @@ pub fn surf_of(f: &Face) -> Option<Surf> {
     let t = tris.iter().max_by(|a, b| tri_area(a).total_cmp(&tri_area(b)))?;
     let c = (t[0] + t[1] + t[2]) / 3.0;
     let q = occ::face_at(&Shape::from(f), c).ok()?;
-    Some(Surf { kind: q.kind, axis: q.axis, at: q.point, normal: q.normal })
+    let (mut lo, mut hi) = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
+    for p in tris.iter().flatten() {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    // the triangles cut across curved faces: grow the box by more than they can be off
+    let pad = DVec3::splat(0.1 * (hi - lo).length() + 0.01);
+    Some(Surf { kind: q.kind, axis: q.axis, at: q.point, normal: q.normal, lo: lo - pad, hi: hi + pad })
 }
 
 /// Whether `p` (on the face's surface) lies inside the face or on its boundary.
@@ -106,7 +116,11 @@ fn same_surface(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
 
 /// Whether two faces lie on the same surface and overlap there.
 fn overlap(a: &Surf, fa: &Face, b: &Surf, fb: &Face) -> bool {
-    same_surface(a, fa, b, fb) && (contains(fb, a.at) || contains(fa, b.at))
+    // the boxes first: a Part Studio of many parts has many faces on one plane (all the bottoms on the
+    // top plane), and asking the kernel about each of them made naming a new part's faces slow
+    let inside = |s: &Surf, p: DVec3| p.cmpge(s.lo).all() && p.cmple(s.hi).all();
+    let (ab, ba) = (inside(b, a.at), inside(a, b.at));
+    (ab || ba) && same_surface(a, fa, b, fb) && ((ab && contains(fb, a.at)) || (ba && contains(fa, b.at)))
 }
 
 /// The edge's middle as the display mesh measures it (the editor finds picked edges by this point).

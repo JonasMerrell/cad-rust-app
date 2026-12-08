@@ -349,6 +349,11 @@ fn specific(tool: &str, prop: &str) -> Option<Value> {
             &[],
             "how the raw stock is worked out",
         ),
+        ("batch", "calls") => arr(
+            json!({"type": "object", "properties": {"tool": t("string", "the tool's name"), "args": {"type": "object", "additionalProperties": true, "description": "its arguments"}}, "required": ["tool"], "description": "one call"}),
+            "the calls in order, each {tool, args} as a tools/call would give them",
+        ),
+        ("batch", "parts") => t("boolean", "false: leave the parts list out of the results (part_count instead); default true"),
         ("set_parts", "parts") => arr(
             obj(
                 json!({"body": common("body").unwrap(), "name": t("string", "part name"), "color": specific("set_part", "color").unwrap(), "material": specific("set_part", "material").unwrap(), "finish": specific("set_part", "finish").unwrap(), "hidden": t("boolean", "hide the part"), "stock": specific("set_part", "stock").unwrap()}),
