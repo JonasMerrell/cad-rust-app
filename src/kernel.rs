@@ -74,7 +74,67 @@ pub struct BodyMesh {
     /// editor to copy into the document when the file is imported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_file: Option<FileProps>,
+    /// Which meshing of the body this is: a rebuild that keeps the body as it was keeps its mesh
+    /// and this number with it (0: none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub serial: u64,
+    /// The triangles and edges were left out because the editor's side was sent this very mesh
+    /// (`serial`) before (see `worker`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stub: bool,
 }
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+impl BodyMesh {
+    /// This mesh without its triangles and edges, which the other side already has (`serial`).
+    pub fn to_stub(&mut self) {
+        self.positions = vec![];
+        self.normals = vec![];
+        self.indices = vec![];
+        self.tri_face = vec![];
+        self.edges = vec![];
+        self.stub = true;
+    }
+
+    /// A stub of this mesh (as `to_stub` leaves it), without copying the triangles first.
+    fn stub_copy(&self) -> BodyMesh {
+        BodyMesh {
+            id: self.id,
+            name: self.name.clone(),
+            faces: self.faces.clone(),
+            volume: self.volume,
+            area: self.area,
+            bbox: self.bbox,
+            centroid: self.centroid,
+            inertia: self.inertia,
+            surface: self.surface,
+            from_file: self.from_file.clone(),
+            serial: self.serial,
+            stub: true,
+            ..Default::default()
+        }
+    }
+
+    /// Fill a stub from the full mesh with the same serial.
+    pub fn fill_from(&mut self, full: &BodyMesh) {
+        self.positions = full.positions.clone();
+        self.normals = full.normals.clone();
+        self.indices = full.indices.clone();
+        self.tri_face = full.tri_face.clone();
+        self.edges = full.edges.clone();
+        self.stub = false;
+    }
+}
+
+/// Serial numbers of body meshes (`BodyMesh::serial`), starting from a clock reading so that a restarted
+/// kernel doesn't reuse its predecessor's.
+static MESH_SERIAL: std::sync::LazyLock<std::sync::atomic::AtomicU64> = std::sync::LazyLock::new(|| {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+    std::sync::atomic::AtomicU64::new(t | 1)
+});
 
 /// A part's name ("" when the file has none) and colour as an imported file gives them.
 pub type FileProps = (String, Option<[u8; 3]>);
@@ -243,6 +303,12 @@ type R<T> = Result<T, String>;
 
 /// Every Part Studio of the workspace, for Derived features (set by the editor).
 pub static STUDIOS: std::sync::Mutex<Vec<Document>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    /// Set by the worker when whoever gets the rebuild results has every mesh it sent before: a body kept from
+    /// an earlier rebuild is then returned as a stub (`BodyMesh::stub`) instead of a copy of its triangles.
+    pub static STUB_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Features of the next rebuild that are skipped because the kernel was stopped on them for taking
 /// too long (rather than crashing), with the time limit in seconds (set by the worker).
@@ -2088,6 +2154,7 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     for (i, b) in m.bodies.iter().enumerate() {
         let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
         let mut checked = None;
+        let was_kept = old.is_some();
         let (mesh, valid, names) = match old {
             Some(k) => {
                 checked = Some(k.issues);
@@ -2095,7 +2162,10 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             }
             None => {
                 let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
-                let mesh = mesh_body(&b.shape);
+                let mesh = mesh_body(&b.shape).map(|mut m| {
+                    m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    m
+                });
                 // the triangles stay with the faces: drop them (as ex_mesh would), so that what later features
                 // read off this shape is what they read off it in a rebuild from scratch
                 if resume && unique_faces(&b.shape).len() < 1500 {
@@ -2134,9 +2204,12 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
                 names_now = Some((names, m.named_count()));
             }
             if resume {
-                keep.push(KeptMesh { shape: dup(&b.shape), mesh: mesh.clone(), valid, names: names_now, issues });
+                let sent = if was_kept && STUB_KEPT.get() { mesh.stub_copy() } else { mesh.clone() };
+                keep.push(KeptMesh { shape: dup(&b.shape), mesh, valid, names: names_now, issues });
+                out.bodies.push(sent);
+            } else {
+                out.bodies.push(mesh);
             }
-            out.bodies.push(mesh);
         }
     }
     if resume {
@@ -3249,6 +3322,14 @@ pub fn origin_frames() -> Vec<(OriginPlane, Frame)> {
     OriginPlane::ALL.iter().map(|p| (*p, p.frame())).collect()
 }
 
+/// A rebuild result as JSON without what differs between equal builds (the meshes' serial numbers).
+#[cfg(test)]
+pub(crate) fn comparable(r: &RebuildResult) -> serde_json::Value {
+    let mut r = r.clone();
+    r.bodies.iter_mut().for_each(|b| b.serial = 0);
+    serde_json::to_value(&r).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3355,7 +3436,7 @@ mod feature_tests {
             forget_resume();
             let fresh = rebuild(doc, &[], |_| {});
             ok(&fresh);
-            assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap(), "{what}");
+            assert_eq!(super::comparable(&resumed), super::comparable(&fresh), "{what}");
             // back to carrying on from this document
             rebuild(doc, &[], |_| {});
             resumed
@@ -3414,7 +3495,7 @@ mod feature_tests {
         let first = rebuild(&a, &[], |_| {});
         rebuild(&b, &[], |_| {});
         let again = rebuild(&a, &[], |_| {});
-        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
+        assert_eq!(super::comparable(&again), super::comparable(&first));
         let s3 = rect_sketch(&mut b, 5.0, 5.0);
         extrude(&mut b, s3, [2.0, 2.0], "3", EndType::Blind, BoolOp::New);
         let grown = rebuild(&b, &[], |_| {});
@@ -3423,8 +3504,8 @@ mod feature_tests {
         forget_resume();
         let fresh = rebuild(&b, &[], |_| {});
         ok(&fresh);
-        assert_eq!(serde_json::to_value(&grown).unwrap(), serde_json::to_value(&fresh).unwrap());
-        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&fresh).unwrap());
+        assert_eq!(super::comparable(&grown), super::comparable(&fresh));
+        assert_eq!(super::comparable(&back), super::comparable(&fresh));
         forget_resume();
     }
 
@@ -4821,7 +4902,7 @@ mod derived_tests {
         MESHES.with_borrow_mut(|m| m.clear());
         let fresh = rebuild(&b2, &[], |_| {});
         assert_eq!(resumed.bodies.len(), 3);
-        assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap());
+        assert_eq!(super::comparable(&resumed), super::comparable(&fresh));
         // the studio derived from built differently: nothing carries over
         *STUDIOS.lock().unwrap() = vec![cube("12"), b2.clone()];
         let changed = feature_hashes(&b2, &[]);

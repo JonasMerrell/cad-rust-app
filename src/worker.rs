@@ -22,11 +22,15 @@ pub enum Request {
     /// All Part Studios of the workspace, for Derived features.
     SetStudios { studios: Vec<Document> },
     Interference { id: u64, items: Vec<(usize, crate::doc::BodyId, [f64; 12])> },
+    /// `full`: send every body's mesh, also those sent before (the editor's side lost them).
+    /// `doc` None: Part Studio `tag` as the last SetStudios gave it (the same document, not sent twice).
     Rebuild {
         id: u64,
         tag: usize,
-        doc: Document,
+        doc: Option<Document>,
         skip: Vec<FeatId>,
+        #[serde(default)]
+        full: bool,
         /// Of `skip`, the features the kernel was stopped on for taking too long, and the limit (s).
         #[serde(default)]
         slow: Vec<FeatId>,
@@ -81,6 +85,10 @@ pub fn worker_main() {
         let _ = writeln!(out, "{TAG}{}", serde_json::to_string(r).unwrap_or_default());
         let _ = out.flush();
     };
+    // serials of the meshes sent so far: a body that is the same as before goes as a stub (`BodyMesh::stub`),
+    // which the editor's side fills from its copy; sending every part's triangles after every change made
+    // each step of a script with hundreds of parts take a tenth of a second or more (VTOL report)
+    let mut sent: std::collections::HashSet<u64> = Default::default();
     for line in rx {
         let Ok(req) = serde_json::from_str::<Request>(&line) else { continue };
         match req {
@@ -94,11 +102,22 @@ pub fn worker_main() {
                     *s = studios;
                 }
             }
-            Request::Rebuild { id, tag, doc, skip, slow, limit } => {
+            Request::Rebuild { id, tag, doc, skip, full, slow, limit } => {
                 if let Ok(mut s) = kernel::SLOW.lock() {
                     *s = (slow, limit);
                 }
-                let result = kernel::rebuild(&doc, &skip, |f| send(&Reply::Progress { id, feature: f }));
+                let Some(doc) = doc.or_else(|| kernel::STUDIOS.lock().ok().and_then(|s| s.get(tag).cloned())) else {
+                    send(&Reply::Rebuilt { id, tag, result: kernel::RebuildResult::default() });
+                    continue;
+                };
+                // bodies kept from an earlier rebuild were sent with it: they come back as stubs
+                kernel::STUB_KEPT.set(!full);
+                let mut result = kernel::rebuild(&doc, &skip, |f| send(&Reply::Progress { id, feature: f }));
+                for b in &mut result.bodies {
+                    if b.serial != 0 && !sent.insert(b.serial) && !full {
+                        b.to_stub();
+                    }
+                }
                 send(&Reply::Rebuilt { id, tag, result });
             }
             Request::Export { id, doc, format, path } => {
@@ -226,6 +245,8 @@ pub struct KernelClient {
     /// Last Part Studio list sent, re-sent when the worker restarts.
     studios: Vec<Document>,
     studios_json: String,
+    /// Each Part Studio's JSON in `studios_json`.
+    studio_json: Vec<String>,
     ctx: Option<egui::Context>,
     /// Build-cache key of the rebuild in flight (0 when it skips features).
     inflight_key: u64,
@@ -237,6 +258,10 @@ pub struct KernelClient {
     cache_rx: Receiver<(u64, Option<RebuildResult>)>,
     /// Rebuilds in flight whose result a cached one has replaced.
     dropped: Vec<u64>,
+    /// The meshes the worker has sent, by serial, with the reply count when last used: the worker
+    /// sends a body it sent before as a stub, filled from here.
+    meshes: std::collections::HashMap<u64, (kernel::BodyMesh, u64)>,
+    replies: u64,
     /// The longest one feature may take (`feature_limit`), and when the worker last showed progress.
     pub limit: Option<std::time::Duration>,
     active_at: std::time::Instant,
@@ -277,12 +302,15 @@ impl KernelClient {
             ctx,
             studios: vec![],
             studios_json: String::new(),
+            studio_json: vec![],
             inflight_key: 0,
             cache_dirs: vec![],
             cache_pending: vec![],
             cache_tx,
             cache_rx,
             dropped: vec![],
+            meshes: Default::default(),
+            replies: 0,
             limit: feature_limit(),
             active_at: std::time::Instant::now(),
             failure: None,
@@ -326,6 +354,7 @@ impl KernelClient {
             }
         });
         self.proc = Some(Proc { child, stdin, rx });
+        self.meshes.clear();
         self.send(&Request::Ping);
         if !self.studios.is_empty() {
             let studios = self.studios.clone();
@@ -334,8 +363,12 @@ impl KernelClient {
     }
 
     fn send(&mut self, r: &Request) {
+        let line = serde_json::to_string(r).unwrap_or_default();
+        self.send_line(&line);
+    }
+
+    fn send_line(&mut self, line: &str) {
         if let Some(p) = &mut self.proc {
-            let line = serde_json::to_string(r).unwrap_or_default();
             if writeln!(p.stdin, "{line}").and_then(|_| p.stdin.flush()).is_err() {
                 // the reader thread will notice the exit
             }
@@ -344,7 +377,9 @@ impl KernelClient {
 
     /// Tell the worker about every Part Studio (only sends when something changed).
     pub fn set_studios(&mut self, studios: Vec<Document>) {
-        let json = serde_json::to_string(&studios).unwrap_or_default();
+        let each: Vec<String> = studios.iter().map(|d| serde_json::to_string(d).unwrap_or_default()).collect();
+        let json = format!("[{}]", each.join(","));
+        self.studio_json = each;
         if json != self.studios_json {
             self.studios_json = json;
             self.studios = studios.clone();
@@ -376,6 +411,29 @@ impl KernelClient {
             }
             self.start_next();
         }
+    }
+
+    /// Keep the full meshes of a rebuild reply and fill its stubs from those kept; false when a stub's
+    /// mesh isn't here.
+    fn fill_meshes(&mut self, r: &mut RebuildResult) -> bool {
+        self.replies += 1;
+        let now = self.replies;
+        for b in r.bodies.iter().filter(|b| !b.stub && b.serial != 0) {
+            self.meshes.insert(b.serial, (b.clone(), now));
+        }
+        let mut ok = true;
+        for b in r.bodies.iter_mut().filter(|b| b.stub) {
+            match self.meshes.get_mut(&b.serial) {
+                Some((full, used)) => {
+                    b.fill_from(full);
+                    *used = now;
+                }
+                None => ok = false,
+            }
+        }
+        // meshes of bodies no recent rebuild had (a miss costs one more reply with all of them)
+        self.meshes.retain(|_, (_, used)| *used + 16 > now);
+        ok
     }
 
     pub fn busy(&self) -> bool {
@@ -452,8 +510,13 @@ impl KernelClient {
         let id = self.next_id;
         self.next_id += 1;
         self.inflight_key = if skip.is_empty() { self.cache_key(&doc) } else { 0 };
+        // the worker has this very document from the Part Studio list: don't send (and parse) it again
+        let doc_json = serde_json::to_string(&doc).unwrap_or_default();
+        let known = self.studio_json.get(tag) == Some(&doc_json);
         let limit = self.limit.map_or(0, |l| l.as_secs());
-        self.send(&Request::Rebuild { id, tag, doc: doc.clone(), skip: skip.clone(), slow, limit });
+        let line = serde_json::to_string(&Request::Rebuild { id, tag, doc: None, skip: skip.clone(), full: false, slow, limit }).unwrap_or_default();
+        let line = if known { line } else { line.replacen("\"doc\":null", &format!("\"doc\":{doc_json}"), 1) };
+        self.send_line(&line);
         self.inflight = Some((id, tag, doc, skip, None));
         self.state = KernelState::Busy;
         self.active_at = std::time::Instant::now();
@@ -531,7 +594,16 @@ impl KernelClient {
                         }
                     }
                 }
-                Ev::Reply(Reply::Rebuilt { id, tag, result }) => self.on_rebuilt(id, tag, result, &mut out),
+                Ev::Reply(Reply::Rebuilt { id, tag, mut result }) => {
+                    if self.fill_meshes(&mut result) {
+                        self.on_rebuilt(id, tag, result, &mut out);
+                    } else if let Some((_, tag, doc, skip, _)) = self.inflight.as_ref().filter(|f| f.0 == id) {
+                        // a mesh this side no longer has: the same rebuild again (resumed, so quick) with all of them
+                        log::info!("Part Studio {tag}: asking the kernel for every mesh again");
+                        let r = Request::Rebuild { id, tag: *tag, doc: Some(doc.clone()), skip: skip.clone(), full: true, slow: vec![], limit: 0 };
+                        self.send(&r);
+                    }
+                }
                 Ev::Reply(Reply::Projected { tag, key, views, .. }) => out.push(Outcome::Projected(tag, key, views)),
                 Ev::Reply(Reply::Interference { pairs, .. }) => out.push(Outcome::Interference(pairs)),
                 Ev::Reply(Reply::Queried { result, .. }) => out.push(Outcome::Queried(result)),
@@ -755,6 +827,30 @@ mod tests {
         let id = k.inflight.as_ref().unwrap().0;
         k.on_rebuilt(id, 0, RebuildResult::default(), &mut out);
         assert!(matches!(out.as_slice(), [Outcome::Rebuilt(0, _)]));
+    }
+
+    /// Meshes sent before come as stubs and are filled from the copy kept here; a stub of a mesh this side
+    /// doesn't have makes the reply incomplete (the rebuild is then asked for again in full).
+    #[test]
+    fn stubs_are_filled_from_meshes_sent_before() {
+        let mut k = client();
+        let full = kernel::BodyMesh { serial: 7, positions: vec![1.0, 2.0, 3.0], indices: vec![0, 0, 0], ..Default::default() };
+        let mut first = RebuildResult::default();
+        first.bodies.push(full.clone());
+        assert!(k.fill_meshes(&mut first));
+        let mut stub = full.clone();
+        stub.to_stub();
+        stub.name = "Part 2".into();
+        let mut again = RebuildResult::default();
+        again.bodies.push(stub.clone());
+        assert!(k.fill_meshes(&mut again));
+        assert_eq!(again.bodies[0].positions, full.positions);
+        assert!(!again.bodies[0].stub);
+        assert_eq!(again.bodies[0].name, "Part 2", "the stub's own fields stay");
+        let mut unknown = RebuildResult::default();
+        stub.serial = 8;
+        unknown.bodies.push(stub);
+        assert!(!k.fill_meshes(&mut unknown));
     }
 
     #[test]

@@ -152,7 +152,7 @@ mod workspace;
 /// Command line help; `prog` is the name the program was started as (normally rcad).
 fn usage(prog: &str) -> String {
     format!(
-        "{prog} {}\n\nusage:\n  {prog} [part.json]                         open the editor\n  {prog} part.json --studio S [--part P]     open it on that Part Studio and part (OrcaSlicer's Edit in rCAD)\n  {prog} mcp                                 Model Context Protocol server on stdio (for AI agents)\n  {prog} run [--stop-on-error] script.json   run a JSON list of tool calls (see AGENTS.md)\n  {prog} script file.rhai [args…]            run a Rhai script with no window (see SCRIPTING.md)\n  {prog} chat --doc part.json --prompt TEXT  one request to Claude about a document, no window (JSON lines out)\n  {prog} github status|repos|clone|sync …     the GitHub account and projects, no window (JSON out)\n  {prog} serve [--port N] [--projects DIR]   serve this computer's projects to rCAD on the network (rcad serve --help)\n  {prog} web [NAME | URL]                    open a web page (the printer's Mainsail, ...) in rCAD's viewer; no NAME lists them\n  {prog} --version | --help",
+        "{prog} {}\n\nusage:\n  {prog} [part.json]                         open the editor\n  {prog} part.json --studio S [--part P]     open it on that Part Studio and part (OrcaSlicer's Edit in rCAD)\n  {prog} mcp                                 Model Context Protocol server on stdio (for AI agents)\n  {prog} run [--stop-on-error] [--defer] [--no-parts] script.json\n                                             run a JSON list of tool calls (see AGENTS.md)\n  {prog} script file.rhai [args…]            run a Rhai script with no window (see SCRIPTING.md)\n  {prog} chat --doc part.json --prompt TEXT  one request to Claude about a document, no window (JSON lines out)\n  {prog} github status|repos|clone|sync …     the GitHub account and projects, no window (JSON out)\n  {prog} serve [--port N] [--projects DIR]   serve this computer's projects to rCAD on the network (rcad serve --help)\n  {prog} web [NAME | URL]                    open a web page (the printer's Mainsail, ...) in rCAD's viewer; no NAME lists them\n  {prog} --version | --help",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -177,17 +177,18 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         Some("run") => {
-            let stop = args[2..].iter().any(|a| a == "--stop-on-error");
-            let rest: Vec<&String> = args[2..].iter().filter(|a| *a != "--stop-on-error").collect();
+            const FLAGS: [&str; 3] = ["--stop-on-error", "--defer", "--no-parts"];
+            let has = |f: &str| args[2..].iter().any(|a| a == f);
+            let rest: Vec<&String> = args[2..].iter().filter(|a| !FLAGS.contains(&a.as_str())).collect();
             let (Some(path), 1) = (rest.first(), rest.len()) else {
-                eprintln!("usage: {prog} run [--stop-on-error] script.json");
+                eprintln!("usage: {prog} run [--stop-on-error] [--defer] [--no-parts] script.json");
                 std::process::exit(2);
             };
             if path.starts_with('-') {
-                eprintln!("unknown option {path}\nusage: {prog} run [--stop-on-error] script.json");
+                eprintln!("unknown option {path}\nusage: {prog} run [--stop-on-error] [--defer] [--no-parts] script.json");
                 std::process::exit(2);
             }
-            let code = agent::run_script(path, stop);
+            let code = agent::run_script(path, has("--stop-on-error"), has("--defer"), has("--no-parts"));
             // simulation states still being written (`cam_sim_saves`)
             cam_sim_saves::flush(std::time::Duration::from_secs(120));
             std::process::exit(code);
