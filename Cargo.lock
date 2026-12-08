@@ -4036,6 +4036,7 @@ dependencies = [
  "log",
  "opencascade",
  "opencascade-sys",
+ "rayon",
  "rfd",
  "rhai",
  "ring",

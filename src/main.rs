@@ -64,6 +64,7 @@ mod fea_print;
 mod fea_solve;
 mod fea_ui;
 mod fea_web;
+mod topopt;
 mod feature_handles;
 mod circuit;
 mod circuit_mcu;
