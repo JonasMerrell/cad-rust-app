@@ -74,7 +74,67 @@ pub struct BodyMesh {
     /// editor to copy into the document when the file is imported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_file: Option<FileProps>,
+    /// Which meshing of the body this is: a rebuild that keeps the body as it was keeps its mesh
+    /// and this number with it (0: none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub serial: u64,
+    /// The triangles and edges were left out because the editor's side was sent this very mesh
+    /// (`serial`) before (see `worker`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stub: bool,
 }
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+impl BodyMesh {
+    /// This mesh without its triangles and edges, which the other side already has (`serial`).
+    pub fn to_stub(&mut self) {
+        self.positions = vec![];
+        self.normals = vec![];
+        self.indices = vec![];
+        self.tri_face = vec![];
+        self.edges = vec![];
+        self.stub = true;
+    }
+
+    /// A stub of this mesh (as `to_stub` leaves it), without copying the triangles first.
+    fn stub_copy(&self) -> BodyMesh {
+        BodyMesh {
+            id: self.id,
+            name: self.name.clone(),
+            faces: self.faces.clone(),
+            volume: self.volume,
+            area: self.area,
+            bbox: self.bbox,
+            centroid: self.centroid,
+            inertia: self.inertia,
+            surface: self.surface,
+            from_file: self.from_file.clone(),
+            serial: self.serial,
+            stub: true,
+            ..Default::default()
+        }
+    }
+
+    /// Fill a stub from the full mesh with the same serial.
+    pub fn fill_from(&mut self, full: &BodyMesh) {
+        self.positions = full.positions.clone();
+        self.normals = full.normals.clone();
+        self.indices = full.indices.clone();
+        self.tri_face = full.tri_face.clone();
+        self.edges = full.edges.clone();
+        self.stub = false;
+    }
+}
+
+/// Serial numbers of body meshes (`BodyMesh::serial`), starting from a clock reading so that a restarted
+/// kernel doesn't reuse its predecessor's.
+static MESH_SERIAL: std::sync::LazyLock<std::sync::atomic::AtomicU64> = std::sync::LazyLock::new(|| {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+    std::sync::atomic::AtomicU64::new(t | 1)
+});
 
 /// A part's name ("" when the file has none) and colour as an imported file gives them.
 pub type FileProps = (String, Option<[u8; 3]>);
@@ -243,6 +303,16 @@ type R<T> = Result<T, String>;
 
 /// Every Part Studio of the workspace, for Derived features (set by the editor).
 pub static STUDIOS: std::sync::Mutex<Vec<Document>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    /// Set by the worker when whoever gets the rebuild results has every mesh it sent before: a body kept from
+    /// an earlier rebuild is then returned as a stub (`BodyMesh::stub`) instead of a copy of its triangles.
+    pub static STUB_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Features of the next rebuild that are skipped because the kernel was stopped on them for taking
+/// too long (rather than crashing), with the time limit in seconds (set by the worker).
+pub static SLOW: std::sync::Mutex<(Vec<FeatId>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
 thread_local! {
     static DERIVE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -710,8 +780,19 @@ impl<'a> Model<'a> {
             Op::Sweep { profiles, path, op } => {
                 let faces = self.profile_faces(profiles)?;
                 let spine = self.path_wire(path)?;
+                let line = straight_spine(&Shape::from(&spine));
                 let mut tools = vec![];
                 for (face, _) in &faces {
+                    // along a straight path a sweep is an extrusion: built as one, its sides are
+                    // exact (circles stay circles) instead of the pipe's approximated B-spline
+                    // surfaces, which make later booleans with them slow or hang (VTOL report)
+                    if let Some((a, b)) = line {
+                        let fs = Shape::from(face);
+                        let c = occ::bbox(&fs, false).map(|(lo, hi)| (lo + hi) / 2.0).unwrap_or(a);
+                        let v = if (c - a).length() <= (c - b).length() { b - a } else { a - b };
+                        tools.push(occ::checked(occ::prism(&fs, v)?, "the sweep", "")?);
+                        continue;
+                    }
                     // the outer boundary swept, less each hole swept the same way
                     const HINT: &str = " (the path may turn back on itself or too sharply for the profile)";
                     let sweep = |w: &Wire| occ::sweep(w, &spine, false).map_err(|e| format!("{e}{HINT}"));
@@ -1311,7 +1392,7 @@ impl<'a> Model<'a> {
                 for &i in &tool_idx {
                     let tool = &self.bodies[i].shape;
                     shape = match kind {
-                        BooleanKind::Union => occ::fuse(&shape, tool)?,
+                        BooleanKind::Union => fuse_checked(&shape, tool)?,
                         BooleanKind::Subtract => occ::cut(&shape, tool)?,
                         BooleanKind::Intersect => occ::common(&shape, tool)?,
                     };
@@ -1326,7 +1407,7 @@ impl<'a> Model<'a> {
                 // a union of parts that don't touch would make one part of separate solids: keep them apart
                 let pieces = if *kind == BooleanKind::Union { solids_of(&shape) } else { vec![] };
                 if pieces.len() > solids_of(&self.bodies[t].shape).len() {
-                    return Err("the parts don't touch, so they can't be joined into one part (they are left as they were)".into());
+                    return Err(format!("the parts don't touch, so they can't be joined into one part (they are left as they were){}", gap_note(&pieces)));
                 }
                 self.bodies[t].shape = shape;
                 if !keep_tools || *kind == BooleanKind::Union {
@@ -2016,9 +2097,19 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             continue;
         }
         let error = if skip.contains(&f.id) {
-            Some("the kernel crashed on this feature; it stays skipped until you change it or what it depends on".to_string())
+            let slow = SLOW.lock().ok().filter(|s| s.0.contains(&f.id)).map(|s| s.1);
+            Some(match slow {
+                Some(secs) => format!("the kernel was stopped on this feature after {secs} s without finishing (OpenCascade can loop on nearly touching or tangent faces); it stays skipped until you change it or what it depends on"),
+                None => "the kernel crashed on this feature; it stays skipped until you change it or what it depends on".to_string(),
+            })
         } else {
             progress(f.id);
+            // tests of the time limit: a feature that never finishes, as a looping boolean would
+            if std::env::var("RCAD_TEST_STALL_FEATURE").is_ok_and(|n| n == f.name) {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
             let t = std::time::Instant::now();
             m.current.set(f.id);
             let e = m.run(f.id).err();
@@ -2052,6 +2143,8 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     }
     out.refs = m.updates.take();
     // bodies that are the same shapes as in the last rebuild (a resumed rebuild keeps them) keep their meshes
+    // the features are done: what follows (meshing, checking) is not any one feature's
+    progress(0);
     let last = if resume { take_meshes(&hashes) } else { Meshes::default() };
     // the faces named the same in both rebuilds: those of the features they have in common
     let common = last.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count().min(last.named_after.len()).min(named_after.len());
@@ -2061,6 +2154,7 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
     for (i, b) in m.bodies.iter().enumerate() {
         let old = kept.iter().position(|k| occ::is_same(&k.shape, &b.shape)).map(|k| kept.swap_remove(k));
         let mut checked = None;
+        let was_kept = old.is_some();
         let (mesh, valid, names) = match old {
             Some(k) => {
                 checked = Some(k.issues);
@@ -2068,7 +2162,10 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
             }
             None => {
                 let valid = unique_faces(&b.shape).len() >= 1500 || occ::is_valid(&b.shape);
-                let mesh = mesh_body(&b.shape);
+                let mesh = mesh_body(&b.shape).map(|mut m| {
+                    m.serial = MESH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    m
+                });
                 // the triangles stay with the faces: drop them (as ex_mesh would), so that what later features
                 // read off this shape is what they read off it in a rebuild from scratch
                 if resume && unique_faces(&b.shape).len() < 1500 {
@@ -2107,9 +2204,12 @@ pub fn rebuild(doc: &Document, skip: &[FeatId], mut progress: impl FnMut(FeatId)
                 names_now = Some((names, m.named_count()));
             }
             if resume {
-                keep.push(KeptMesh { shape: dup(&b.shape), mesh: mesh.clone(), valid, names: names_now, issues });
+                let sent = if was_kept && STUB_KEPT.get() { mesh.stub_copy() } else { mesh.clone() };
+                keep.push(KeptMesh { shape: dup(&b.shape), mesh, valid, names: names_now, issues });
+                out.bodies.push(sent);
+            } else {
+                out.bodies.push(mesh);
             }
-            out.bodies.push(mesh);
         }
     }
     if resume {
@@ -2538,6 +2638,73 @@ fn fuse_all(mut tools: Vec<Shape>) -> R<Shape> {
     Ok(acc)
 }
 
+/// A union checked for what OpenCascade gets wrong where faces nearly coincide (an end cap lying
+/// a few microns off the other part's side, two cylinders crossing at a fraction of a degree):
+/// it can leave overlapping parts apart or drop one of them. The result's volume must lie between
+/// the larger part's and the sum of both, and parts that touch must have joined; otherwise the
+/// union is redone with growing fuzzy tolerances, then with the tool nudged by a micron, and the
+/// first result that passes is kept (the plain one when none does).
+fn fuse_checked(a: &Shape, b: &Shape) -> R<Shape> {
+    let r = occ::fuse(a, b)?;
+    let (va, vb) = (volume(a), volume(b));
+    let (na, nb) = (solids_of(a).len(), solids_of(b).len());
+    let tol = 1e-6 * (va.abs() + vb.abs()) + 1e-9;
+    let mut touching: Option<bool> = None;
+    let mut good = |s: &Shape| -> bool {
+        let v = volume(s);
+        if v < va.max(vb) - tol || v > va + vb + tol {
+            return false;
+        }
+        if solids_of(s).len() < na + nb {
+            return true;
+        }
+        // nothing joined: right only when the parts are apart
+        !*touching.get_or_insert_with(|| occ::distance(a, b).map(|d| d.0 < 1e-6).unwrap_or(false))
+    };
+    if good(&r) {
+        return Ok(r);
+    }
+    for f in [1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2] {
+        if let Ok(s) = occ::boolean_n(&[a], &[b], 0, f, true) {
+            if occ::is_valid(&s) && good(&s) {
+                log::info!("union redone with a fuzzy tolerance of {f} mm");
+                return Ok(s);
+            }
+        }
+    }
+    for d in [DVec3::new(1e-3, 0.0, 0.0), DVec3::new(0.0, 1e-3, 0.0), DVec3::new(0.0, 0.0, 1e-3)] {
+        if let Ok(s) = occ::translate(b, d).and_then(|bn| occ::fuse(a, &bn)) {
+            if occ::is_valid(&s) && good(&s) {
+                log::info!("union redone with the tool moved by {d:?} mm");
+                return Ok(s);
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// Where separate pieces come closest, for an error about parts that don't touch: " (2 pieces,
+/// 0.32 mm apart at -260, -9.12, -12)".
+fn gap_note(pieces: &[Shape]) -> String {
+    let mut best: Option<(f64, DVec3, DVec3)> = None;
+    for i in 0..pieces.len().min(20) {
+        for j in i + 1..pieces.len().min(20) {
+            if let Ok(d) = occ::distance(&pieces[i], &pieces[j]) {
+                if best.map_or(true, |b| d.0 < b.0) {
+                    best = Some(d);
+                }
+            }
+        }
+    }
+    match best {
+        Some((d, p, q)) => {
+            let m = (p + q) / 2.0;
+            format!(": they make {} separate pieces, the closest {d:.3} mm apart near ({:.2}, {:.2}, {:.2})", pieces.len(), m.x, m.y, m.z)
+        }
+        None => String::new(),
+    }
+}
+
 /// Group shapes that touch or overlap and fuse each group (in one boolean); the group with the
 /// first shape comes first, with the solid holding it first.
 fn join_touching(shapes: Vec<Shape>) -> R<Vec<Shape>> {
@@ -2716,6 +2883,36 @@ pub fn solids_of(s: &Shape) -> Vec<Shape> {
 
 pub fn unique_faces(s: &Shape) -> Vec<Face> {
     explore(s, ffi::top_abs::TopAbs_ShapeEnum::TopAbs_FACE).iter().map(|x| Face::from_face(ffi::topo_ds::TopoDS::Face(x))).collect()
+}
+
+/// The two ends of a sweep path made only of straight edges on one line (one line, or a line
+/// split into collinear pieces), or None when the path bends.
+fn straight_spine(spine: &Shape) -> Option<(DVec3, DVec3)> {
+    let mut pts = vec![];
+    for e in unique_edges(spine) {
+        let i = occ::edge_info(&Shape::from(&e)).ok()?;
+        if i.kind != 0 {
+            return None; // not a line
+        }
+        pts.push(i.start);
+        pts.push(i.end);
+    }
+    let a = *pts.first()?;
+    let b = *pts.iter().max_by(|p, q| (**p - a).length().total_cmp(&(**q - a).length()))?;
+    let d = b - a;
+    if d.length() < 1e-9 {
+        return None;
+    }
+    let u = d.normalize();
+    // every point on the line through a and b
+    if pts.iter().any(|p| (*p - a - u * (*p - a).dot(u)).length() > 1e-6 * d.length().max(1.0)) {
+        return None;
+    }
+    // the ends: the extreme points along it
+    let t = |p: &DVec3| (*p - a).dot(u);
+    let lo = *pts.iter().min_by(|p, q| t(p).total_cmp(&t(q)))?;
+    let hi = *pts.iter().max_by(|p, q| t(p).total_cmp(&t(q)))?;
+    Some((lo, hi))
 }
 
 pub fn unique_edges(s: &Shape) -> Vec<Edge> {
@@ -3125,6 +3322,14 @@ pub fn origin_frames() -> Vec<(OriginPlane, Frame)> {
     OriginPlane::ALL.iter().map(|p| (*p, p.frame())).collect()
 }
 
+/// A rebuild result as JSON without what differs between equal builds (the meshes' serial numbers).
+#[cfg(test)]
+pub(crate) fn comparable(r: &RebuildResult) -> serde_json::Value {
+    let mut r = r.clone();
+    r.bodies.iter_mut().for_each(|b| b.serial = 0);
+    serde_json::to_value(&r).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3231,7 +3436,7 @@ mod feature_tests {
             forget_resume();
             let fresh = rebuild(doc, &[], |_| {});
             ok(&fresh);
-            assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap(), "{what}");
+            assert_eq!(super::comparable(&resumed), super::comparable(&fresh), "{what}");
             // back to carrying on from this document
             rebuild(doc, &[], |_| {});
             resumed
@@ -3290,7 +3495,7 @@ mod feature_tests {
         let first = rebuild(&a, &[], |_| {});
         rebuild(&b, &[], |_| {});
         let again = rebuild(&a, &[], |_| {});
-        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
+        assert_eq!(super::comparable(&again), super::comparable(&first));
         let s3 = rect_sketch(&mut b, 5.0, 5.0);
         extrude(&mut b, s3, [2.0, 2.0], "3", EndType::Blind, BoolOp::New);
         let grown = rebuild(&b, &[], |_| {});
@@ -3299,8 +3504,8 @@ mod feature_tests {
         forget_resume();
         let fresh = rebuild(&b, &[], |_| {});
         ok(&fresh);
-        assert_eq!(serde_json::to_value(&grown).unwrap(), serde_json::to_value(&fresh).unwrap());
-        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&fresh).unwrap());
+        assert_eq!(super::comparable(&grown), super::comparable(&fresh));
+        assert_eq!(super::comparable(&back), super::comparable(&fresh));
         forget_resume();
     }
 
@@ -4697,7 +4902,7 @@ mod derived_tests {
         MESHES.with_borrow_mut(|m| m.clear());
         let fresh = rebuild(&b2, &[], |_| {});
         assert_eq!(resumed.bodies.len(), 3);
-        assert_eq!(serde_json::to_value(&resumed).unwrap(), serde_json::to_value(&fresh).unwrap());
+        assert_eq!(super::comparable(&resumed), super::comparable(&fresh));
         // the studio derived from built differently: nothing carries over
         *STUDIOS.lock().unwrap() = vec![cube("12"), b2.clone()];
         let changed = feature_hashes(&b2, &[]);
@@ -5312,6 +5517,62 @@ mod sweep_pattern_tests {
         let along = std::f64::consts::PI * 25.0 * (50.0 + 30.0 * 2f64.sqrt());
         let v = r.bodies[0].volume;
         assert!(v > 0.97 * along && v < 1.03 * along, "{v} vs {along}");
+        assert!(r.issues.is_empty(), "{:?}", r.issues);
+    }
+
+    /// A round piece of cable from `a` to `b` (each end carried on 0.8 × r), its circle across x: an
+    /// oblique extrusion, as the VTOL report's script made them.
+    fn cable_piece(a: DVec3, b: DVec3) -> Shape {
+        let d = (b - a).normalize();
+        let (a, b) = (a - d * 1.12, b + d * 1.12);
+        let e = occ::ellipse_edge(a, DVec3::X, DVec3::Y, 1.4, 1.4, 0.0, std::f64::consts::TAU, true).unwrap();
+        let f = occ::face(&occ::wire(&[e]).unwrap(), &[]).unwrap();
+        occ::prism(&Shape::from(&f), b - a).unwrap()
+    }
+
+    #[test]
+    fn union_joins_cable_pieces_meeting_at_a_shallow_angle() {
+        // 0.3° apart: the end cap of each lies a few microns off the other's side, and OpenCascade's
+        // fuse left the two apart ("the parts don't touch") or dropped one
+        let p = cable_piece(DVec3::new(-150.0, -37.5, -12.0), DVec3::new(-200.0, -24.0, -12.0));
+        let q = cable_piece(DVec3::new(-200.0, -24.0, -12.0), DVec3::new(-260.0, -8.0, -12.0));
+        let (vp, vq) = (volume(&p), volume(&q));
+        let u = fuse_checked(&p, &q).unwrap();
+        assert_eq!(solids_of(&u).len(), 1);
+        let v = volume(&u);
+        // less the overlap: about 2.2 mm of a 1.4 mm radius
+        assert!(v > vp.max(vq) && v < vp + vq - 10.0 && v > vp + vq - 16.0, "{v} from {vp} + {vq}");
+        assert!(occ::is_valid(&u));
+    }
+
+    #[test]
+    fn union_of_parts_apart_says_how_far() {
+        let p = cable_piece(DVec3::ZERO, DVec3::new(10.0, 0.0, 0.0));
+        let q = cable_piece(DVec3::new(10.0, 5.0, 0.0), DVec3::new(20.0, 5.0, 0.0));
+        let u = fuse_checked(&p, &q).unwrap();
+        let pieces = solids_of(&u);
+        assert_eq!(pieces.len(), 2);
+        let note = gap_note(&pieces);
+        assert!(note.contains("2 separate pieces, the closest 2.200 mm apart"), "{note}");
+    }
+
+    #[test]
+    fn sweep_along_a_straight_slanted_path_is_an_exact_extrusion() {
+        // the profile is not square to the path: the sweep shears it, like an extrusion along the path
+        let mut doc = Document::default();
+        let disc = sketch(&mut doc, OriginPlane::Top, |s| {
+            let c = s.add_point(DVec2::ZERO);
+            s.add_curve(Geom::Circle { c, r: 1.4 }, false);
+        });
+        let path = sketch(&mut doc, OriginPlane::Front, |s| polyline(s, &[(0.0, 0.0), (13.5, 50.0)]));
+        sweep(&mut doc, disc, [0.0, 0.0], path);
+        let r = rebuild(&doc, &[], |_| {});
+        ok(&r);
+        let want = std::f64::consts::PI * 1.4 * 1.4 * 50.0;
+        let b = &r.bodies[0];
+        assert!((b.volume - want).abs() < 1e-6 * want, "{} vs {want}", b.volume);
+        // exact faces: the sides are one surface of extrusion and two flat caps, not B-spline patches
+        assert_eq!(b.faces.len(), 3);
         assert!(r.issues.is_empty(), "{:?}", r.issues);
     }
 
