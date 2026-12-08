@@ -4,8 +4,11 @@
 
 use super::*;
 
+/// The bulk relaxation the studies use (`study::BULK`): the validations run with it.
+const BULK: f32 = study::BULK;
+
 /// The long validations take minutes on a CPU: they run when there is a GPU (or RCAD_CFD_SLOW is set).
-fn fast_enough() -> bool {
+pub(super) fn fast_enough() -> bool {
     if gpu::available().is_some() || std::env::var_os("RCAD_CFD_SLOW").is_some() {
         return true;
     }
@@ -60,11 +63,11 @@ fn sphere_cut(p: [f64; 3], d: [f64; 3], c: [f64; 3], r: f64) -> Option<f64> {
     (0.0..=1.0).contains(&t).then_some(t)
 }
 
-/// CPU and GPU give the same flow (when there is a GPU): a box with an inlet, an outlet, a sphere, a
-/// body force and the LES model on, so every boundary rule and the collision are compared.
+/// CPU and GPU give the same flow (when there is a GPU): a box with an inlet, an outlet, a slip floor, a
+/// sphere, a body force and the LES model on, so every boundary rule and the collision are compared.
 #[test]
 fn cpu_and_gpu_agree() {
-    let mut s = Setup::new([28, 20, 18], Model { nu: 0.02, smagorinsky: 0.15, force: [1e-6, 2e-6, 0.0] });
+    let mut s = Setup::new([28, 20, 18], Model { nu: 0.02, smagorinsky: 0.15, force: [1e-6, 2e-6, 0.0], bulk: BULK });
     let inlet = s.add_bc([0.04, 0.0, 0.005, 1.0]);
     let outlet = s.add_bc([0.0, 0.0, 0.0, 1.0]);
     for z in 0..18 {
@@ -77,6 +80,14 @@ fn cpu_and_gpu_agree() {
         for x in 1..27 {
             let i = s.idx(x, 0, z);
             s.set_wall(i, 2);
+        }
+    }
+    // a free-slip floor
+    let slip = s.add_bc([2.0, 0.0, 0.0, 1.0]);
+    for y in 1..20 {
+        for x in 1..27 {
+            let i = s.idx(x, y, 0);
+            s.set_slip(i, slip);
         }
     }
     let c = [10.3, 9.6, 8.8];
@@ -111,7 +122,7 @@ fn poiseuille_channel() {
     let nu = 0.1;
     let umax = 0.05;
     let g = umax * 8.0 * nu / (h * h);
-    let mut s = Setup::new([4, ny, 1], Model { nu: nu as f32, smagorinsky: 0.0, force: [g as f32, 0.0, 0.0] });
+    let mut s = Setup::new([4, ny, 1], Model { nu: nu as f32, smagorinsky: 0.0, force: [g as f32, 0.0, 0.0], bulk: BULK });
     for x in 0..4 {
         let i = s.idx(x, 0, 0);
         s.set_wall(i, 0);
@@ -145,7 +156,7 @@ fn poiseuille_pipe() {
     let umax = 0.04;
     let g = umax * 4.0 * nu / (r * r);
     let run = |bouzidi: bool| {
-        let mut s = Setup::new([4, n, n], Model { nu: nu as f32, smagorinsky: 0.0, force: [g as f32, 0.0, 0.0] });
+        let mut s = Setup::new([4, n, n], Model { nu: nu as f32, smagorinsky: 0.0, force: [g as f32, 0.0, 0.0], bulk: BULK });
         s.solid(0, |p| (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2) >= r * r, |p, d| if bouzidi { circle_cut(p, d, c, r, 0, true) } else { None });
         let mut sv = solver(&s);
         sv.run(20_000);
@@ -191,7 +202,7 @@ const GHIA_V1000: [f64; 17] =
 fn cavity(n: usize, re: f64, steps: u32, smag: f32) -> (f64, f64) {
     let lid = 0.1;
     let nu = lid * n as f64 / re;
-    let mut s = Setup::new([n + 2, n + 2, 1], Model { nu: nu as f32, smagorinsky: smag, force: [0.0; 3] });
+    let mut s = Setup::new([n + 2, n + 2, 1], Model { nu: nu as f32, smagorinsky: smag, force: [0.0; 3], bulk: BULK });
     for k in 0..n + 2 {
         for i in [s.idx(0, k, 0), s.idx(n + 1, k, 0), s.idx(k, 0, 0)] {
             s.set_wall(i, 0);
@@ -252,7 +263,7 @@ fn turek(d: usize, re: f64, ubar: f64, smag: f32) -> Turek {
     let dx = 0.1 / d as f64;
     let (h, l) = ((0.41 / dx).round() as usize, (2.2 / dx).round() as usize);
     let nu = ubar * d as f64 / re;
-    let mut s = Setup::new([l + 2, h + 2, 1], Model { nu: nu as f32, smagorinsky: smag, force: [0.0; 3] });
+    let mut s = Setup::new([l + 2, h + 2, 1], Model { nu: nu as f32, smagorinsky: smag, force: [0.0; 3], bulk: BULK });
     let out = s.add_bc([0.0, 0.0, 0.0, 1.0]);
     let mut inlet = Vec::new();
     for y in 0..h + 2 {
@@ -389,7 +400,7 @@ fn sphere(re: f64, d: f64) -> f64 {
     let u = 0.04;
     let nu = u * d / re;
     let (nx, ny) = ((20.0 * d) as usize, (10.0 * d) as usize);
-    let mut s = Setup::new([nx, ny, ny], Model { nu: nu as f32, smagorinsky: 0.0, force: [0.0; 3] });
+    let mut s = Setup::new([nx, ny, ny], Model { nu: nu as f32, smagorinsky: 0.0, force: [0.0; 3], bulk: BULK });
     s.start = [u as f32, 0.0, 0.0];
     let far = s.add_bc([u as f32, 0.0, 0.0, 1.0]);
     let out = s.add_bc([0.0, 0.0, 0.0, 1.0]);
@@ -437,7 +448,7 @@ fn sphere_drag() {
 #[ignore = "benchmark"]
 fn throughput() {
     let n = 128;
-    let mut s = Setup::new([n, n, n], Model { nu: 0.01, smagorinsky: 0.12, force: [0.0; 3] });
+    let mut s = Setup::new([n, n, n], Model { nu: 0.01, smagorinsky: 0.12, force: [0.0; 3], bulk: BULK });
     s.start = [0.05, 0.0, 0.0];
     let c = [40.0, 64.0, 64.0];
     s.solid(0, |p| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2) < 100.0, |p, d| sphere_cut(p, d, c, 10.0));

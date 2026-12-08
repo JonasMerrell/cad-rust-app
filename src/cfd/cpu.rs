@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::{C, FLUID, NONE, PRESSURE, Q, Tables, VELOCITY, W, WALL, feq, opp};
+use super::{C, FLUID, NONE, PRESSURE, Q, SLIP, Tables, VELOCITY, W, WALL, feq, mirror, opp};
 
 pub(crate) struct Cpu {
     pub t: Tables,
@@ -170,6 +170,14 @@ fn update(t: &Tables, a: &[[f32; Q]], i: usize, src: &[usize; Q]) -> ([f32; Q], 
                 let v = t.bc[(fl >> 8) as usize];
                 let cu = c[0] * u_x[0] + c[1] * u_x[1] + c[2] * u_x[2];
                 f[k] = -own[o] + 2.0 * W[k] * v[3] * (1.0 + 4.5 * cu * cu - 1.5 * uu);
+            } else if kind == SLIP {
+                // the population that left the cell beside this one (along the wall) towards the wall, reflected
+                let ax = t.bc[(fl >> 8) as usize][0] as usize;
+                let m = mirror(k, ax);
+                let mut tc = [-C[k][0], -C[k][1], -C[k][2]];
+                tc[ax] = 0;
+                let y = neighbour(t.n, i, tc);
+                f[k] = if t.flags[y] & 0xff == FLUID { a[y][m] + W[m] } else { own[m] };
             } else {
                 f[k] = own[o];
             }
@@ -223,6 +231,8 @@ fn collide(f: &[f32; Q], m: super::Model) -> [f32; Q] {
         tau0
     };
     let keep = 1.0 - 1.0 / tau;
+    // the trace (bulk) part relaxes on its own time: a high bulk viscosity damps sound waves
+    let keep_b = if m.bulk > 0.0 { 1.0 - 1.0 / m.bulk } else { keep };
     let tr = (p[0] + p[1] + p[2]) / 3.0;
     let guo = 1.0 - 0.5 / tau;
     let mut out = [0f32; Q];
@@ -233,7 +243,8 @@ fn collide(f: &[f32; Q], m: super::Model) -> [f32; Q] {
         let s = guo * W[k] * ((3.0 * (c[0] - u[0]) + 9.0 * cu * c[0]) * fo[0] + (3.0 * (c[1] - u[1]) + 9.0 * cu * c[1]) * fo[1] + (3.0 * (c[2] - u[2]) + 9.0 * cu * c[2]) * fo[2]);
         // the non-equilibrium part keeps its first moment, -F/2 (Guo's scheme), and its second (Π)
         let cf = c[0] * fo[0] + c[1] * fo[1] + c[2] * fo[2];
-        out[k] = eq[k] + keep * W[k] * (4.5 * qp - 1.5 * cf) + s - W[k];
+        let cc = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+        out[k] = eq[k] + W[k] * (4.5 * (keep * qp + (keep_b - keep) * tr * (cc - 1.0)) - 1.5 * keep * cf) + s - W[k];
     }
     out
 }

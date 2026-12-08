@@ -4,6 +4,7 @@ use glam::DVec3;
 use serde_json::{Value, json};
 
 use super::{R, Session, round};
+use crate::cfd::study::{Domain, FLUIDS, Flow, FlowResult, OpeningKind};
 use crate::drawing_ui::DocCtx;
 use crate::fea::{self, Analysis, FacePick, Load, LoadKind, Outcome, ProfileKind, Solution, Study, Support, SupportKind};
 
@@ -52,7 +53,7 @@ fn apply(s: &mut Study, a: &Value) -> R<()> {
         s.bodies = serde_json::from_value(b.clone()).map_err(|_| "bodies: [[feature, index], …]")?;
     }
     if let Some(k) = a.get("analysis").and_then(|v| v.as_str()) {
-        s.analysis = Analysis::from_key(k).ok_or("analysis: static, modal or transient")?;
+        s.analysis = Analysis::from_key(k).ok_or("analysis: static, modal, transient or flow")?;
     }
     if let Some(m) = a.get("material").and_then(|v| v.as_str()) {
         if !m.is_empty() && fea::elastic(m).is_none() {
@@ -243,7 +244,140 @@ fn apply(s: &mut Study, a: &Value) -> R<()> {
             }
         }
     }
+    if let Some(f) = a.get("flow") {
+        apply_flow(&mut s.flow, f)?;
+        if a.get("analysis").is_none() {
+            s.analysis = Analysis::Flow;
+        }
+    }
     Ok(())
+}
+
+/// The `flow` object of create/edit_simulation: fields given replace the study's (openings: the whole list).
+fn apply_flow(fl: &mut Flow, v: &Value) -> R<()> {
+    let o = v.as_object().ok_or("flow: an object {domain, fluid, wind, openings, cell, time, …}")?;
+    let num = |k: &str| -> R<Option<f64>> {
+        match o.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(x) => x.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| format!("flow.{k}: a number")),
+        }
+    };
+    let xyz = |x: &Value, what: &str| -> R<[f64; 3]> { serde_json::from_value(x.clone()).map_err(|_| format!("{what}: [x, y, z]")) };
+    if let Some(d) = o.get("domain").and_then(|v| v.as_str()) {
+        fl.domain = match d {
+            "external" => Domain::External,
+            "internal" => Domain::Internal,
+            _ => return Err("flow.domain: external (a wind tunnel round the parts) or internal (inside them, from the openings)".into()),
+        };
+    }
+    if let Some(f) = o.get("fluid").and_then(|v| v.as_str()) {
+        if !FLUIDS.iter().any(|x| x.0 == f) {
+            return Err("flow.fluid: air or water".into());
+        }
+        fl.fluid = f.into();
+    }
+    if o.contains_key("density") {
+        fl.density = num("density")?.filter(|x| *x > 0.0);
+    }
+    if o.contains_key("viscosity") {
+        fl.viscosity = num("viscosity")?.filter(|x| *x > 0.0);
+    }
+    if let Some(w) = o.get("wind") {
+        fl.wind = xyz(w, "flow.wind")?;
+    }
+    match o.get("tunnel") {
+        Some(Value::Null) => fl.tunnel = None,
+        Some(t) => fl.tunnel = Some(serde_json::from_value(t.clone()).map_err(|_| "flow.tunnel: [[x, y, z], [x, y, z]] (two corners, mm) or null")?),
+        None => {}
+    }
+    if o.contains_key("cell") {
+        fl.cell = num("cell")?.filter(|x| *x > 0.0);
+    }
+    if o.contains_key("time") {
+        fl.time = num("time")?.filter(|x| *x > 0.0);
+    }
+    if let Some(t) = o.get("turbulence").and_then(|v| v.as_bool()) {
+        fl.turbulence = t;
+    }
+    if let Some(list) = o.get("openings") {
+        let list = list.as_array().ok_or("flow.openings: a list")?;
+        fl.openings.clear();
+        for (i, x) in list.iter().enumerate() {
+            let what = format!("flow.openings[{i}]");
+            let g = |k: &str| x.get(k).and_then(|v| v.as_f64());
+            let ty = x.get("type").and_then(|v| v.as_str()).ok_or_else(|| format!("{what}: give type (velocity, flow_rate, pressure or fan)"))?;
+            let kind = match ty {
+                "velocity" => OpeningKind::Velocity { speed: g("speed").ok_or_else(|| format!("{what}: velocity needs speed (m/s into the fluid)"))? },
+                "flow_rate" => OpeningKind::FlowRate { flow: g("flow").ok_or_else(|| format!("{what}: flow_rate needs flow (l/min)"))? },
+                "pressure" => OpeningKind::Pressure { pressure: g("pressure").unwrap_or(0.0) },
+                "fan" => OpeningKind::Fan {
+                    flow: g("flow").filter(|q| *q > 0.0).ok_or_else(|| format!("{what}: fan needs flow (l/min with nothing in the way)"))?,
+                    pressure: g("pressure").filter(|p| *p > 0.0).ok_or_else(|| format!("{what}: fan needs pressure (Pa it stalls at)"))?,
+                },
+                _ => return Err(format!("{what}: type is velocity, flow_rate, pressure or fan")),
+            };
+            let id = fl.add_opening(kind);
+            let op = fl.openings.iter_mut().find(|p| p.id == id).unwrap();
+            op.faces = faces_arg(x)?;
+            if let Some(n) = x.get("name").and_then(|v| v.as_str()) {
+                op.name = n.into();
+            }
+            op.suppressed = x.get("suppressed").and_then(|v| v.as_bool()).unwrap_or(false);
+        }
+    }
+    Ok(())
+}
+
+fn flow_summary(s: &Study, r: &FlowResult, studio_names: &dyn Fn(crate::doc::BodyId) -> String) -> Value {
+    let g = r.grid();
+    let (rho, mu) = s.flow.fluid_props();
+    let wind = DVec3::from(s.flow.wind);
+    let forces: Vec<Value> = r
+        .forces
+        .iter()
+        .map(|f| {
+            let v = DVec3::from(f.force_n);
+            let mut o = json!({"part": studio_names(f.body), "body": f.body, "force_n": [sig(v.x), sig(v.y), sig(v.z)]});
+            if s.flow.domain == Domain::External && wind.length() > 0.0 {
+                let d = wind.normalize();
+                o["drag_n"] = json!(sig(v.dot(d)));
+                o["lift_n"] = json!(sig((v - d * v.dot(d)).length()));
+            }
+            o
+        })
+        .collect();
+    let mut v = json!({
+        "analysis": "flow",
+        "domain": s.flow.domain.key(),
+        "fluid": {"name": s.flow.fluid, "density_kg_m3": rho, "viscosity_pa_s": mu},
+        "grid": {"cells": r.cells, "fluid_cells": r.fluid_cells, "cell_mm": sig(g.h), "size": g.n, "box_mm": [v3(g.lo()), v3(g.hi())], "turbulence": if s.flow.turbulence { "Smagorinsky LES" } else { "none" }},
+        "device": r.device,
+        "steps": r.steps,
+        "time_step_s": sig(r.units.dt),
+        "simulated_s": sig(r.simulated_s),
+        "solve_seconds": sig(r.seconds),
+        "settled": r.converged,
+        "max_speed_m_s": sig(r.max_speed_m_s),
+        "max_speed_at": r.max_speed_at.map(round),
+        "openings": r.ports.iter().map(|p| json!({"name": p.name, "type": p.kind, "flow_l_min": sig(p.flow_l_min), "mean_speed_m_s": sig(p.mean_speed_m_s), "mean_pressure_pa": sig(p.mean_pressure_pa), "area_mm2": sig(p.area_mm2)})).collect::<Vec<_>>(),
+        "forces": forces,
+        "warnings": r.warnings,
+        "units": "mm, m/s, Pa above ambient, l/min (positive into the fluid), N",
+    });
+    // flow balance: what goes in comes out
+    let net: f64 = r.ports.iter().map(|p| p.flow_l_min).sum();
+    let inflow: f64 = r.ports.iter().map(|p| p.flow_l_min.max(0.0)).sum();
+    if inflow > 0.0 {
+        v["flow_balance"] = json!({"in_l_min": sig(inflow), "net_l_min": sig(net)});
+        let outs: Vec<&crate::cfd::study::PortResult> = r.ports.iter().filter(|p| p.flow_l_min < 0.0).collect();
+        if outs.len() > 1 {
+            let q: Vec<f64> = outs.iter().map(|p| -p.flow_l_min).collect();
+            let mean = q.iter().sum::<f64>() / q.len() as f64;
+            let spread = q.iter().map(|x| (x - mean).abs()).fold(0.0, f64::max) / mean.max(1e-12);
+            v["outlet_spread"] = json!({"mean_l_min": sig(mean), "largest_departure_pct": sig(spread * 100.0)});
+        }
+    }
+    v
 }
 
 fn v3(v: DVec3) -> Value {
@@ -415,6 +549,102 @@ impl Session {
         Ok((st, o))
     }
 
+    /// Solve a flow study, or take it from this session's last solve or the disk cache.
+    fn flow_solve(&mut self, si: usize) -> R<(Study, std::sync::Arc<FlowResult>)> {
+        self.sync();
+        let s = self.ws.sims[si].clone();
+        self.ensure_built(s.studio)?;
+        let input = fea::input(self.bodies(s.studio), self.studio_doc(s.studio), &s.bodies);
+        if input.tris.is_empty() {
+            return Err(format!("Part Studio {} has no parts to simulate the flow round", s.studio));
+        }
+        let gpu = crate::cfd::study::gpu_name().is_some();
+        let key = crate::cfd::cache::key(&s.flow, &input, gpu);
+        if let Some((k, r)) = &self.flow_cache {
+            if *k == key {
+                return Ok((s, r.clone()));
+            }
+        }
+        let dirs = crate::cfd::cache::dirs_for(self.path.as_deref().map(std::path::Path::new));
+        if let Some(r) = crate::cfd::cache::load(&dirs, key) {
+            let r = std::sync::Arc::new(r);
+            self.flow_cache = Some((key, r.clone()));
+            return Ok((s, r));
+        }
+        let start = std::time::Instant::now();
+        let last = std::cell::RefCell::new((String::new(), -1));
+        let progress = |stage: &str, f: f32| {
+            let step = (f * 10.0).floor() as i32;
+            let mut l = last.borrow_mut();
+            if l.0 != stage || l.1 != step {
+                eprintln!("{}: {stage} {}% ({:.0} s)", s.name, (f * 100.0).round(), start.elapsed().as_secs_f64());
+                *l = (stage.to_string(), step);
+            }
+        };
+        let cancel = self.cancel.clone();
+        let stopped = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let r = crate::cfd::study::run(&s.flow, &input, &progress, &stopped)?;
+        if r.warnings.iter().all(|w| !w.starts_with("stopped")) {
+            crate::cfd::cache::store(&dirs, key, &r);
+        }
+        let r = std::sync::Arc::new(r);
+        self.flow_cache = Some((key, r.clone()));
+        Ok((s, r))
+    }
+
+    /// What solving a flow study will take: cells, memory, steps and time on this computer's device.
+    fn flow_estimate(&mut self, s: &Study) -> Value {
+        let input = fea::input(self.bodies(s.studio), self.studio_doc(s.studio), &s.bodies);
+        if input.tris.is_empty() {
+            return Value::Null;
+        }
+        let c = crate::cfd::study::estimate(&s.flow, &input);
+        json!({"cells": c.cells, "cell_mm": sig(c.cell_mm), "memory_mb": c.bytes >> 20, "steps_at_most": c.steps, "seconds_at_most": sig(c.secs), "device": crate::cfd::study::gpu_name().map(|g| format!("GPU: {g}")).unwrap_or_else(|| "CPU".into()), "note": "a run without a time stops when the flow settles, often well before the most"})
+    }
+
+    /// A flow study's openings must be on the study's parts.
+    fn check_flow(&mut self, s: &Study) -> R<()> {
+        if s.studio >= self.ws.studios.len() {
+            return Err(format!("no Part Studio {}", s.studio));
+        }
+        self.ensure_built(s.studio)?;
+        let input = fea::input(self.bodies(s.studio), self.studio_doc(s.studio), &s.bodies);
+        if input.tris.is_empty() {
+            return Ok(());
+        }
+        for o in s.flow.openings.iter().filter(|o| !o.suppressed) {
+            if o.faces.is_empty() {
+                return Err(format!("opening {:?} has no faces: give faces [{{point, normal}}] from list_geometry", o.name));
+            }
+            for (i, f) in o.faces.iter().enumerate() {
+                if input.resolve(f).is_none() {
+                    return Err(format!(
+                        "opening {:?}: faces[{i}] at [{}, {}, {}] is not on a face of the parts in Part Studio {} (list_geometry gives face refs)",
+                        o.name,
+                        round(f.point[0]),
+                        round(f.point[1]),
+                        round(f.point[2]),
+                        s.studio
+                    ));
+                }
+            }
+        }
+        if s.flow.domain == Domain::Internal && !s.flow.openings.iter().any(|o| !o.suppressed) {
+            return Err("an internal flow needs openings: close the duct's ends with lids and give their inner faces as inlets, outlets or fans".into());
+        }
+        Ok(())
+    }
+
+    fn part_label(&self, studio: usize) -> impl Fn(crate::doc::BodyId) -> String + '_ {
+        move |b| {
+            self.studio_doc(studio)
+                .and_then(|d| d.parts.get(&crate::doc::body_key(b)))
+                .and_then(|p| p.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("part {:?}", b))
+        }
+    }
+
     /// Supports' and loads' faces must be on the study's parts: a face ref that matches no face is
     /// named here instead of failing at solve time.
     fn check_faces(&mut self, s: &Study) -> R<()> {
@@ -488,17 +718,53 @@ impl Session {
                 let n = self.ws.sims.len() + 1;
                 let mut s = Study { name: format!("Simulation {n}"), studio: self.cur, ..Default::default() };
                 apply(&mut s, a)?;
-                self.check_faces(&s)?;
+                if s.analysis == Analysis::Flow {
+                    self.check_flow(&s)?
+                } else {
+                    self.check_faces(&s)?
+                }
                 self.ws.sims.push(s.clone());
-                json!({"simulation": self.ws.sims.len() - 1, "study": s, "hint": "run solve_simulation for results"})
+                let mut v = json!({"simulation": self.ws.sims.len() - 1, "study": s, "hint": "run solve_simulation for results"});
+                if s.analysis == Analysis::Flow {
+                    v["estimate"] = self.flow_estimate(&s);
+                }
+                v
             }
             "edit_simulation" => {
                 let si = self.sim_idx(a)?;
                 let mut s = self.ws.sims[si].clone();
                 apply(&mut s, a)?;
-                self.check_faces(&s)?;
+                if s.analysis == Analysis::Flow {
+                    self.check_flow(&s)?
+                } else {
+                    self.check_faces(&s)?
+                }
                 self.ws.sims[si] = s.clone();
-                json!({"simulation": si, "study": s})
+                let mut v = json!({"simulation": si, "study": s});
+                if s.analysis == Analysis::Flow {
+                    v["estimate"] = self.flow_estimate(&s);
+                }
+                v
+            }
+            "solve_simulation" | "render_simulation" | "export_simulation_web" if self.sim_idx(a).is_ok_and(|si| self.ws.sims[si].analysis == Analysis::Flow) => {
+                let si = self.sim_idx(a)?;
+                let (s, r) = self.flow_solve(si)?;
+                let mut v = flow_summary(&s, &r, &self.part_label(s.studio));
+                v["simulation"] = json!(si);
+                if name == "export_simulation_web" {
+                    return Err("a flow study's web page comes with the Simulation tab's flow view (next step): use render_simulation for slices".into());
+                }
+                if name == "render_simulation" || a.get("render").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let png = render_flow(&s, &r, a)?;
+                    if name == "render_simulation" {
+                        if let Some(p) = a.get("path").and_then(|p| p.as_str()) {
+                            super::write_out(p, &png)?;
+                        }
+                        return Ok((json!({"simulation": si, "saved": a.get("path")}), Some(png)));
+                    }
+                    return Ok((v, Some(png)));
+                }
+                v
             }
             "solve_simulation" => {
                 let si = self.sim_idx(a)?;
@@ -667,6 +933,85 @@ impl Session {
     }
 }
 
+/// PNG of a slice through a flow result: field speed (default), pressure, vx, vy or vz on the plane
+/// `plane` (x, y or z; default across the smallest extent's axis… the middle of the box) at `at` mm.
+fn render_flow(s: &Study, r: &FlowResult, a: &Value) -> R<Vec<u8>> {
+    let field = a.get("field").and_then(|v| v.as_str()).unwrap_or("speed");
+    let field = if matches!(field, "pressure" | "vx" | "vy" | "vz") { field } else { "speed" };
+    let g = r.grid();
+    let axis = match a.get("plane").and_then(|v| v.as_str()) {
+        Some("x") => 0,
+        Some("y") => 1,
+        Some("z") => 2,
+        Some(p) => return Err(format!("plane: x, y or z (not {p})")),
+        // the axis the box is thinnest along (a 2D-looking slice through a duct or round a part)
+        None => (0..3).min_by_key(|&k| g.n[k]).unwrap_or(2),
+    };
+    let mid = (g.lo()[axis] + g.hi()[axis]) / 2.0;
+    let at = a.get("at").and_then(|v| v.as_f64()).unwrap_or(mid);
+    let sl = crate::cfd::study::slice(r, field, axis, at);
+    let vals: Vec<f64> = sl.vals.iter().flatten().copied().collect();
+    if vals.is_empty() {
+        return Err(format!("no fluid on the {} = {at} mm plane", ["x", "y", "z"][axis]));
+    }
+    let (lo, hi) = vals.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+    let (lo, hi) = if field == "speed" { (0.0, hi.max(1e-12)) } else { (lo, hi.max(lo + 1e-12)) };
+    let w = a.get("width").and_then(|v| v.as_u64()).unwrap_or(900).clamp(64, 4096) as u32;
+    let h = a.get("height").and_then(|v| v.as_u64()).unwrap_or(700).clamp(64, 4096) as u32;
+    // fit the slice into the picture between the title, the colour bar (left) and the footnote
+    let (top, bottom, left, right) = (40.0, 34.0, 120.0, 16.0);
+    let scale = ((w as f64 - left - right) / sl.w as f64).min((h as f64 - top - bottom) / sl.h as f64);
+    let (ox, oy) = (left + (w as f64 - left - right - sl.w as f64 * scale) / 2.0, top + (h as f64 - top - bottom - sl.h as f64 * scale) / 2.0);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+    for py in 0..h {
+        for px in 0..w {
+            let fx = (px as f64 + 0.5 - ox) / scale;
+            let fy = (oy + sl.h as f64 * scale - (py as f64 + 0.5)) / scale;
+            if fx < 0.0 || fy < 0.0 || fx >= sl.w as f64 || fy >= sl.h as f64 {
+                continue;
+            }
+            let k = fx as usize + sl.w * fy as usize;
+            let c = match (sl.vals[k], sl.kind[k]) {
+                (Some(v), _) => {
+                    let c = crate::fea_ui::colormap(((v - lo) / (hi - lo)) as f32);
+                    [c.r(), c.g(), c.b()]
+                }
+                (None, 1) => [70, 70, 75],
+                (None, 2) => [150, 60, 200],
+                (None, 4) => [225, 225, 230],
+                _ => [245, 245, 245],
+            };
+            img.put_pixel(px, py, image::Rgba([c[0], c[1], c[2], 255]));
+        }
+    }
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    let (name, unit) = match field {
+        "pressure" => ("Pressure", "Pa above ambient"),
+        "vx" => ("Velocity x", "m/s"),
+        "vy" => ("Velocity y", "m/s"),
+        "vz" => ("Velocity z", "m/s"),
+        _ => ("Speed", "m/s"),
+    };
+    let ax = ["x", "y", "z"];
+    let k = (((at - g.origin[axis]) / g.h).round().max(0.0) as usize).min(g.n[axis] - 1);
+    let title = format!("{} · {name} ({unit}) · {} = {} mm", s.name, ax[axis], sig(g.origin[axis] + k as f64 * g.h));
+    let foot = format!(
+        "{} across, {} up · {} mm cells · {} · {}{}",
+        ax[sl.axes.0],
+        ax[sl.axes.1],
+        sig(g.h),
+        s.flow.fluid,
+        if r.converged { "settled" } else { "snapshot" },
+        if r.ports.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", r.ports.iter().map(|p| format!("{} {} l/min", p.name, sig(p.flow_l_min))).collect::<Vec<_>>().join(", "))
+        }
+    );
+    annotate(&png, &title, &foot, lo, hi, false, |t| crate::fea_ui::colormap(t)).map_err(|e| e.to_string())
+}
+
 /// Draw a title, a colour bar with its scale (`lo` to `hi`; `rev`: low values red) and a footnote on a
 /// rendered PNG.
 fn annotate(png: &[u8], title: &str, foot: &str, lo: f64, hi: f64, rev: bool, colormap: impl Fn(f32) -> egui::Color32) -> Result<Vec<u8>, String> {
@@ -760,13 +1105,13 @@ pub fn tools() -> Vec<Value> {
     let fields = json!({
         "simulation": {"type": "integer"}, "name": {"type": "string"}, "studio": {"type": "integer"}, "bodies": {"type": "array"},
         "analysis": {"type": "string"}, "material": {"type": "string"}, "print": {}, "loss_factors": {"type": "object"}, "mesh_size": {}, "refine": {"type": "boolean"}, "mesh_controls": {"type": "array"}, "mode": {"type": "string"}, "bcs": {"type": "array"}, "periodic": {"type": "array"}, "gravity": {}, "solver": {"type": "string"}, "modes": {"type": "integer"},
-        "transient": {"type": "object"}, "supports": {"type": "array"}, "loads": {"type": "array"}
+        "transient": {"type": "object"}, "supports": {"type": "array"}, "loads": {"type": "array"}, "flow": {"type": "object"}
     });
     vec![
-        json!({"name": "create_simulation", "description": "Add a Simulation tab: linear elastic finite element analysis of a Part Studio's parts (auto-meshed with 10-node tetrahedra; parts that touch are bonded). Units mm, N, MPa, s. Fields: name, studio (default the active one), bodies [[f,i],…] (default every visible part), analysis (static: deflection and stress; modal: natural frequencies and mode shapes; transient: response over time), material (applies to every part; \"\" = each part's own material from set_part, and parts of different materials are meshed separately and bonded where they touch: Steel, Stainless steel, Stainless steel 303, Aluminium 6061, Aluminium 7075, Brass, Copper, Titanium, Tungsten alloy, Urethane foam, PLA, ABS, PETG, Nylon, Nylon (humid), ASA, PC, PLA-CF, PETG-CF, ASA-CF, PET-CF, PPS-CF, PA6-CF, PA6-CF (humid), PA12-CF, PA12-CF (humid), Oak, Pine; \"\" = the part's material, steel when unset), print (3D-printed plastic parts, FDM: null = solid isotropic; true = defaults; or {model: layered (default: transversely isotropic about build_dir, maker X-Y/Z data, failure by pressure-modified von Mises (1.3x stronger in compression) plus interlayer tension/shear) | isotropic (average modulus, weakest Z strength), infill (% sparse density, default 20), pattern: grid | triangles | honeycomb | gyroid (Gibson-Ashby scaling), walls (default 2), line_width (mm, 0.45), top_bottom (solid layers, 4), layer_height (mm, 0.2), build_dir ([x,y,z], default [0,0,1]), layer_bond (layer bond over the data sheet's Z strength, default 1; 0.5-0.8 for cool, fast or tall prints)}; applies to parts of PLA, PETG, ABS, ASA, PC, Nylon, Nylon (humid), PLA-CF, PETG-CF, ASA-CF, PET-CF, PPS-CF, PA6-CF, PA6-CF (humid), PA12-CF, PA12-CF (humid): walls and top/bottom skin are solid, the inside is infill, so mesh at or below the wall thickness on faces that matter), mesh_size (element size mm, null = auto), refine (default true: smaller elements at small holes and fillets, about a third of their radius, grading back to mesh_size), mesh_controls [{faces, size (element size mm on those faces), name}] (finer mesh where you expect the peak stress), mode (simple (default): supports and loads below; advanced: a static study with crackh3d's boundary conditions and solver, set with bcs, periodic, gravity and solver, and supports/loads ignored), bcs (advanced) [{type: fixed | displacement {u: [x|null, y|null, z|null] mm} | symmetry | pressure {p MPa} | traction {t: [x,y,z] MPa} | force {f: [x,y,z] N total} | spring {k: [x,y,z] N/mm³ per area} | remote_rigid {point, force, moment N·mm, u: [..|null], rot: [..|null] rad (null = free)} | remote_distributing {point, force, moment} | point_force {at: [x,y,z], f}, faces, name}], periodic (advanced) [{a: [face refs] (leads), b: [face refs] (follows), offset ([x,y,z] from A to B, default from face centres), jump ([x,y,z] mm: u_B - u_A, e.g. mean strain × offset), name}], gravity (advanced: [x,y,z] in g or null), solver (advanced: iterative (CG+AMG, default) | direct), modes (modal: how many, default 6), transient {profile: step | ramp | pulse (half-sine impact) | sine (shaking), time (ramp/pulse length s), frequency (sine Hz), duration (s, null = five periods of the lowest natural frequency), steps (default 400), damping (fraction of critical, default 0.02)}, loss_factors {material: η} (replace the library's structural loss factors; each material's η damps transient runs and modal results report each mode's loss factor and −60 dB decay time), supports [{kind: fixed | roller (slides on its faces, also symmetry planes), faces: [face refs {point, normal} from list_geometry], name}], loads [{kind: force (total N spread over the faces) | pressure (MPa into the faces) | gravity (value in g on the whole part), value, direction ([x,y,z] or \"-z\" etc., default -z), normal (force pushes into the faces instead), faces, at [x,y,z] + radius (only the part of the faces within radius of that point, e.g. an impact at the face centre), name}]. Static needs at least one support and one load; modal and transient work with or without supports (a free transient reports the vibration with the rigid motion taken out). Returns the simulation index.", "inputSchema": obj(fields.clone(), &[])}),
+        json!({"name": "create_simulation", "description": "Add a Simulation tab: linear elastic finite element analysis of a Part Studio's parts, or (analysis flow, settings in flow) a CFD flow study of air or water through or round them (auto-meshed with 10-node tetrahedra; parts that touch are bonded). Units mm, N, MPa, s. Fields: name, studio (default the active one), bodies [[f,i],…] (default every visible part), analysis (static: deflection and stress; modal: natural frequencies and mode shapes; transient: response over time), material (applies to every part; \"\" = each part's own material from set_part, and parts of different materials are meshed separately and bonded where they touch: Steel, Stainless steel, Stainless steel 303, Aluminium 6061, Aluminium 7075, Brass, Copper, Titanium, Tungsten alloy, Urethane foam, PLA, ABS, PETG, Nylon, Nylon (humid), ASA, PC, PLA-CF, PETG-CF, ASA-CF, PET-CF, PPS-CF, PA6-CF, PA6-CF (humid), PA12-CF, PA12-CF (humid), Oak, Pine; \"\" = the part's material, steel when unset), print (3D-printed plastic parts, FDM: null = solid isotropic; true = defaults; or {model: layered (default: transversely isotropic about build_dir, maker X-Y/Z data, failure by pressure-modified von Mises (1.3x stronger in compression) plus interlayer tension/shear) | isotropic (average modulus, weakest Z strength), infill (% sparse density, default 20), pattern: grid | triangles | honeycomb | gyroid (Gibson-Ashby scaling), walls (default 2), line_width (mm, 0.45), top_bottom (solid layers, 4), layer_height (mm, 0.2), build_dir ([x,y,z], default [0,0,1]), layer_bond (layer bond over the data sheet's Z strength, default 1; 0.5-0.8 for cool, fast or tall prints)}; applies to parts of PLA, PETG, ABS, ASA, PC, Nylon, Nylon (humid), PLA-CF, PETG-CF, ASA-CF, PET-CF, PPS-CF, PA6-CF, PA6-CF (humid), PA12-CF, PA12-CF (humid): walls and top/bottom skin are solid, the inside is infill, so mesh at or below the wall thickness on faces that matter), mesh_size (element size mm, null = auto), refine (default true: smaller elements at small holes and fillets, about a third of their radius, grading back to mesh_size), mesh_controls [{faces, size (element size mm on those faces), name}] (finer mesh where you expect the peak stress), mode (simple (default): supports and loads below; advanced: a static study with crackh3d's boundary conditions and solver, set with bcs, periodic, gravity and solver, and supports/loads ignored), bcs (advanced) [{type: fixed | displacement {u: [x|null, y|null, z|null] mm} | symmetry | pressure {p MPa} | traction {t: [x,y,z] MPa} | force {f: [x,y,z] N total} | spring {k: [x,y,z] N/mm³ per area} | remote_rigid {point, force, moment N·mm, u: [..|null], rot: [..|null] rad (null = free)} | remote_distributing {point, force, moment} | point_force {at: [x,y,z], f}, faces, name}], periodic (advanced) [{a: [face refs] (leads), b: [face refs] (follows), offset ([x,y,z] from A to B, default from face centres), jump ([x,y,z] mm: u_B - u_A, e.g. mean strain × offset), name}], gravity (advanced: [x,y,z] in g or null), solver (advanced: iterative (CG+AMG, default) | direct), modes (modal: how many, default 6), transient {profile: step | ramp | pulse (half-sine impact) | sine (shaking), time (ramp/pulse length s), frequency (sine Hz), duration (s, null = five periods of the lowest natural frequency), steps (default 400), damping (fraction of critical, default 0.02)}, loss_factors {material: η} (replace the library's structural loss factors; each material's η damps transient runs and modal results report each mode's loss factor and −60 dB decay time), supports [{kind: fixed | roller (slides on its faces, also symmetry planes), faces: [face refs {point, normal} from list_geometry], name}], loads [{kind: force (total N spread over the faces) | pressure (MPa into the faces) | gravity (value in g on the whole part), value, direction ([x,y,z] or \"-z\" etc., default -z), normal (force pushes into the faces instead), faces, at [x,y,z] + radius (only the part of the faces within radius of that point, e.g. an impact at the face centre), name}]. Static needs at least one support and one load; modal and transient work with or without supports (a free transient reports the vibration with the rigid motion taken out). Flow (CFD: lattice Boltzmann on a voxel grid, on the GPU when there is one): flow {domain: external (wind tunnel box round the parts at wind [x,y,z] m/s; tunnel [[x,y,z],[x,y,z]] mm or auto) | internal (the space inside the parts reached from the openings: close every opening of the duct with a lid part, ~1 mm thick, and pick the lid's inner face), fluid: air | water (density kg/m³, viscosity Pa·s override), openings [{type: velocity {speed m/s into the fluid} | flow_rate {flow l/min} | pressure {pressure Pa above ambient, default 0: an outlet} | fan {flow l/min free-air, pressure Pa stall: straight fan curve}, faces, name}], cell (mm, null = auto), time (s, null = until settled), turbulence (LES, default true)}; supports, loads and material are ignored. Returns the simulation index.", "inputSchema": obj(fields.clone(), &[])}),
         json!({"name": "edit_simulation", "description": "Change a Simulation tab (same fields as create_simulation; supports and loads replace the whole lists).", "inputSchema": obj(fields, &["simulation"])}),
-        json!({"name": "solve_simulation", "description": "Mesh and solve a Simulation tab. Static: largest von Mises stress and where, largest displacement, factor of safety (yield / max stress; 3D-printed parts: the walls' margin by the layered criterion (the infill's when nothing is wall), plus infill_factor_of_safety), reaction force of each support. Modal: natural frequencies with effective mass shares along x, y, z. Transient: lowest natural frequency, time step, peak displacement and when, peak stress, and a displacement history. render:true also returns a PNG (as render_simulation).", "inputSchema": obj(json!({"simulation": {"type": "integer"}, "render": {"type": "boolean"}, "field": {"type": "string"}, "mode": {"type": "integer"}, "time": {"type": "number"}, "deform": {"type": "number"}, "view": {"type": "string"}, "direction": {"type": "array"}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &["simulation"])}),
+        json!({"name": "solve_simulation", "description": "Mesh and solve a Simulation tab. Static: largest von Mises stress and where, largest displacement, factor of safety (yield / max stress; 3D-printed parts: the walls' margin by the layered criterion (the infill's when nothing is wall), plus infill_factor_of_safety), reaction force of each support. Modal: natural frequencies with effective mass shares along x, y, z. Transient: lowest natural frequency, time step, peak displacement and when, peak stress, and a displacement history. Flow: flow through each opening (l/min, positive in) with mean speed and pressure, the flow balance and how evenly several outlets share it (outlet_spread), force on each part (drag and lift in a wind tunnel), the fastest speed and where, cells, device, steps and whether the flow settled; results are kept on disk, so a solved study isn't solved again. render:true also returns a PNG (as render_simulation).", "inputSchema": obj(json!({"simulation": {"type": "integer"}, "render": {"type": "boolean"}, "field": {"type": "string"}, "mode": {"type": "integer"}, "time": {"type": "number"}, "deform": {"type": "number"}, "plane": {"type": "string"}, "at": {"type": "number"}, "view": {"type": "string"}, "direction": {"type": "array"}, "width": {"type": "integer"}, "height": {"type": "integer"}}), &["simulation"])}),
         json!({"name": "export_simulation_web", "description": "Save a Simulation tab's result as a self-contained HTML page (opens in a browser, three.js from a CDN): the part's surface coloured by a field (static: von Mises, displacement, factor of safety, principal stresses; transient: stress or displacement), a deformation scale slider, each mode's shape swinging (modal) or the response playing over time (transient), and tap to read the value at a point. Solves first unless this study was just solved.", "inputSchema": obj(json!({"simulation": {"type": "integer"}, "path": {"type": "string"}}), &["simulation", "path"])}),
-        json!({"name": "render_simulation", "description": "PNG of a Simulation tab's result as a colour map (blue low → red high) on the exaggerated deformed shape: field stress (von Mises, default), max_principal, min_principal, displacement, or safety (red where the factor of safety is low); the picture carries a title, a colour scale and the deformation scale; mode (modal, 1-based), time (transient s; default the moment of largest displacement), deform (× the automatic exaggeration, 0 = undeformed), view/direction/width/height/path as in render.", "inputSchema": obj(json!({"simulation": {"type": "integer"}, "field": {"type": "string"}, "mode": {"type": "integer"}, "time": {"type": "number"}, "deform": {"type": "number"}, "view": {"type": "string"}, "direction": {"type": "array"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "path": {"type": "string"}}), &["simulation"])}),
+        json!({"name": "render_simulation", "description": "PNG of a Simulation tab's result as a colour map (blue low → red high). Flow studies: a slice through the flow (field speed, pressure, vx, vy, vz; plane x | y | z at at mm, default the box's thinnest axis through its middle; parts dark grey, openings purple). Structural studies: on the exaggerated deformed shape: field stress (von Mises, default), max_principal, min_principal, displacement, or safety (red where the factor of safety is low); the picture carries a title, a colour scale and the deformation scale; mode (modal, 1-based), time (transient s; default the moment of largest displacement), deform (× the automatic exaggeration, 0 = undeformed), view/direction/width/height/path as in render.", "inputSchema": obj(json!({"simulation": {"type": "integer"}, "field": {"type": "string"}, "mode": {"type": "integer"}, "time": {"type": "number"}, "deform": {"type": "number"}, "plane": {"type": "string"}, "at": {"type": "number"}, "view": {"type": "string"}, "direction": {"type": "array"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "path": {"type": "string"}}), &["simulation"])}),
     ]
 }
