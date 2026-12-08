@@ -794,6 +794,8 @@ impl Drop for KernelClient {
     fn drop(&mut self) {
         if let Some(p) = &mut self.proc {
             let _ = p.child.kill();
+            // reaped, not left a zombie (`rcad mcp` exec'ing a new build of itself keeps its children)
+            let _ = p.child.wait();
         }
     }
 }
