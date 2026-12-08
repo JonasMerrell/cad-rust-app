@@ -38,6 +38,8 @@ pub(crate) use pcb::connect as pcb_connect;
 pub(crate) mod query;
 #[path = "agent_schema.rs"]
 mod schema;
+#[path = "agent_restart.rs"]
+mod restart;
 pub(crate) use schema::MODELLING_TOOLS;
 
 pub struct Session {
@@ -2292,13 +2294,65 @@ pub fn mcp_main() {
         serde_json::from_str(&line).map_err(|e| e.to_string())
     };
     let bridged = bridge.is_some();
+    // started by an earlier build of ourselves (see agent_restart.rs): carry on where it was
+    let handoff = restart::take_handoff();
+    let mut watch = restart::Watch::new(bridged);
+    let label = watch.as_ref().map(|w| w.label.clone()).unwrap_or_else(|| restart::build_label(None));
+    let mut client = restart::Client::default();
+    let mut pending = vec![];
+    // what the next tool result tells the agent
+    let mut note: Option<String> = None;
     let mut s = if bridged { None } else { Some(Session::new()) };
-    let stdin = std::io::stdin();
+    if let Some(h) = handoff {
+        client = h.client;
+        pending = h.pending;
+        let what = match (&mut s, &h.document) {
+            (Some(s), Some(doc)) => s.restore(doc, h.path.clone(), h.studio, &h.saved_keys).unwrap_or_else(|e| {
+                // keep what would have been lost where the agent can get it back
+                let keep = std::env::temp_dir().join(format!("rcad-mcp-unsaved-{}.json", std::process::id()));
+                let kept = std::fs::write(&keep, doc).map(|_| format!("; it is kept in {}", keep.display())).unwrap_or_default();
+                format!("the document couldn't be reopened ({e}){kept}")
+            }),
+            _ => String::new(),
+        };
+        note = Some(format!("rcad updated {} → {label} between calls{}", h.from, if what.is_empty() { String::new() } else { format!("; {what}") }));
+        eprintln!("rcad mcp: {}", note.as_deref().unwrap_or(""));
+        if restart::stable_hash(&tools().to_string()) != h.tools_hash && client.initialized {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+            let _ = out.flush();
+        }
+    }
+    let mut input = std::io::BufReader::with_capacity(1 << 16, restart::Input::stdin(pending));
     let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut raw = vec![];
+    loop {
+        // while idle, look for a new build every couple of seconds
+        if let Some(w) = watch.as_mut() {
+            while !restart::input_waiting(&input, std::time::Duration::from_secs(2)) {
+                if let Some(exe) = w.ready() {
+                    switch(&exe, &label, &client, &mut s, &mut input, w, &mut note);
+                }
+            }
+        }
+        raw.clear();
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&raw).into_owned();
         if line.trim().is_empty() {
             continue;
+        }
+        // a new build found as a request comes in takes the request
+        if let Some(w) = watch.as_mut() {
+            if let Some(exe) = w.ready() {
+                let mut rest = raw.clone();
+                rest.extend(restart::unread(&input));
+                input = std::io::BufReader::with_capacity(1 << 16, restart::Input::stdin(rest));
+                switch(&exe, &label, &client, &mut s, &mut input, w, &mut note);
+                continue;
+            }
         }
         let msg = match serde_json::from_str::<Value>(&line) {
             Ok(m) if m.is_object() => m,
@@ -2320,10 +2374,17 @@ pub fn mcp_main() {
                 // answer with the client's version when we speak it, else our newest
                 let asked = msg["params"].get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("");
                 let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOL_VERSIONS[0]);
+                client = restart::Client {
+                    initialized: true,
+                    protocol_version: Some(version.to_string()),
+                    capabilities: msg["params"].get("capabilities").cloned().unwrap_or(Value::Null),
+                    client_info: msg["params"].get("clientInfo").cloned().unwrap_or(Value::Null),
+                };
                 Some(json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "rcad", "version": env!("CARGO_PKG_VERSION")},
+                    // listChanged: a new build of rcad taking over (agent_restart.rs) may bring other tools
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "rcad", "version": label},
                     "instructions": "Parametric CAD (OpenCascade). Typical flow: create_sketch → sketch_add (+ sketch_constrain) → add_feature extrude with profiles [{sketch: id}] → list_geometry to get face/edge refs → more features → render to check → export / save_document. Lengths are mm. feature_defaults shows a feature kind's params. A call that leaves a feature failing returns isError with ok:false and new_errors (rollback:true undoes it)."
                 }))
             }
@@ -2342,8 +2403,15 @@ pub fn mcp_main() {
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-                Some(match s.as_mut().unwrap().call(name, &args) {
-                    Ok((v, img)) => {
+                let session = s.as_mut().unwrap();
+                let mut r = match session.call(name, &args) {
+                    Ok((mut v, img)) => {
+                        if name == "describe" && v.is_object() {
+                            v["rcad_version"] = json!(label);
+                        }
+                        if let (Some(n), Some(o)) = (note.take(), v.as_object_mut()) {
+                            o.insert("rcad_updated".into(), json!(n));
+                        }
                         // compact JSON: pretty-printing triples the tokens
                         let mut content = vec![json!({"type": "text", "text": v.to_string()})];
                         if let Some(png) = img {
@@ -2352,7 +2420,12 @@ pub fn mcp_main() {
                         json!({"content": content, "isError": failed(&v)})
                     }
                     Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
-                })
+                };
+                // a result that isn't an object (or an error) carries the note as a text of its own
+                if let Some(n) = note.take() {
+                    r["content"].as_array_mut().unwrap().push(json!({"type": "text", "text": n}));
+                }
+                Some(r)
             }
             _ => None,
         };
@@ -2365,6 +2438,55 @@ pub fn mcp_main() {
             let _ = out.flush();
         }
     }
+}
+
+/// Hand the session over to the new build `exe` and exec it (see agent_restart.rs). Returns only if
+/// that failed, with the session restored here from the same handoff and `exe` not to be tried again.
+fn switch(exe: &std::path::Path, label: &str, client: &restart::Client, s: &mut Option<Session>, input: &mut std::io::BufReader<restart::Input>, watch: &mut restart::Watch, note: &mut Option<String>) {
+    let (document, path, studio, saved_keys) = match s.as_mut() {
+        Some(s) => {
+            let (d, p, c, k) = s.handoff_state();
+            (Some(d), p, c, k)
+        }
+        None => (None, None, 0, vec![]),
+    };
+    let h = restart::Handoff {
+        from: label.to_string(),
+        client: client.clone(),
+        pending: restart::unread(input),
+        document,
+        path,
+        studio,
+        saved_keys,
+        tools_hash: restart::stable_hash(&tools().to_string()),
+    };
+    let file = match restart::write_handoff(&h) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("rcad mcp: warning: can't write the handoff for {} ({e}); staying on {label}", exe.display());
+            watch.reject_current();
+            return;
+        }
+    };
+    eprintln!("rcad mcp: {} changed; handing over to it", exe.display());
+    // the kernel worker is stopped (and reaped) with its session; the new program starts its own
+    let had_session = s.take().is_some();
+    crate::cam_sim_saves::flush(std::time::Duration::from_secs(120));
+    let err = restart::exec(exe, &file);
+    // still here: carry on with this build
+    let _ = std::fs::remove_file(&file);
+    eprintln!("rcad mcp: warning: couldn't start {} ({err}); staying on {label}", exe.display());
+    watch.reject_current();
+    if had_session {
+        let mut fresh = Session::new();
+        if let Some(d) = &h.document {
+            if let Err(e) = fresh.restore(d, h.path.clone(), h.studio, &h.saved_keys) {
+                *note = Some(format!("rcad couldn't switch to a new build and lost the open document ({e})"));
+            }
+        }
+        *s = Some(fresh);
+    }
+    *input = std::io::BufReader::with_capacity(1 << 16, restart::Input::stdin(h.pending));
 }
 
 /// `rcad run script.json`: a JSON array of {"tool": name, "args": {...}} steps. Relative input

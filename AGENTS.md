@@ -19,6 +19,21 @@ Agents can drive it in two ways:
 
 Files saved with `save_document` open in the GUI (`rcad part.json`).
 
+## Updates while an agent is connected
+
+`rcad mcp` watches the file it was started from (`rcad` on PATH, through its
+symlinks). When that is replaced by a new build (the nightly installed over it),
+the server moves onto it between calls: once the new file has been left alone
+for 3 s and `rcad --version` runs, it hands over the open document (with its
+unsaved changes, path, remote revision and active Part Studio) and what the
+client sent at `initialize`, stops its kernel worker and execs the new build on
+the same pipes. The next tool result carries `rcad_updated` (e.g. `rcad updated
+0.14.0-nightly.20261207+3cc855e → 0.14.0-nightly.20261208+… between calls;
+part.json reopened with its unsaved changes`), and `describe` gives
+`rcad_version`. A new file that doesn't run is not tried again until it changes
+once more (one warning on stderr). `RCAD_MCP_NO_RESTART=1` turns this off; on
+Windows it is off.
+
 ## Setup
 
 Claude Code (user-wide):
