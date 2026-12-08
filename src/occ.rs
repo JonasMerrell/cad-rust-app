@@ -349,6 +349,16 @@ pub fn edge_points(e: &Shape, deflection: f64) -> Vec<DVec3> {
     ex::ex_edge_points(&e.inner, deflection).chunks(3).map(|c| DVec3::new(c[0], c[1], c[2])).collect()
 }
 
+/// The smallest distance between two shapes (0 when they touch or overlap) and the closest
+/// points on each.
+pub fn distance(a: &Shape, b: &Shape) -> R<(f64, DVec3, DVec3)> {
+    let v = ex::ex_distance(&a.inner, &b.inner);
+    if v.len() < 7 {
+        return Err(last_err("distance"));
+    }
+    Ok((v[0], DVec3::new(v[1], v[2], v[3]), DVec3::new(v[4], v[5], v[6])))
+}
+
 pub fn is_same(a: &Shape, b: &Shape) -> bool {
     ex::ex_is_same(&a.inner, &b.inner)
 }

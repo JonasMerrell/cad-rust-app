@@ -81,6 +81,18 @@ pub struct Session {
     /// geometry is kept on disk, so the next session that opens the same document reads it back instead of
     /// rebuilding. Studios changed since are built as usual and not kept (as in the editor).
     saved_keys: std::collections::HashSet<u64>,
+    /// Deferred rebuilds (`rcad run --defer`, the `batch` tool): modelling calls that need no geometry
+    /// change the document only, and the Part Studio is built once before the next call that reads it.
+    pub defer: bool,
+    /// The document changed since the last build (only while `defer`).
+    dirty: bool,
+    /// Feature errors when the deferred changes began, to tell which ones they brought.
+    deferred_from: Option<Vec<(FeatId, String)>>,
+    /// Leave the parts list out of results (`rcad run --no-parts`, `batch` `parts: false`): with hundreds
+    /// of parts it is most of every result.
+    pub brief: bool,
+    /// What building the deferred changes before the last call found (see `flush`).
+    pub flushed: Option<Value>,
 }
 
 /// One setup built: its key, the parts, the toolpaths, the stock the setups before it leave, and the stock
@@ -119,6 +131,11 @@ impl Session {
             fea_cache: None,
             flow_cache: None,
             saved_keys: Default::default(),
+            defer: false,
+            dirty: false,
+            deferred_from: None,
+            brief: false,
+            flushed: None,
         }
     }
 
@@ -138,6 +155,13 @@ impl Session {
     }
 
     fn rebuild(&mut self) -> R<()> {
+        if self.defer {
+            if self.deferred_from.is_none() {
+                self.deferred_from = Some(self.errors_now());
+            }
+            self.dirty = true;
+            return Ok(());
+        }
         self.rebuilds += 1;
         // solve every sketch first, as the editor does; one that solved and is as it was then, with the same
         // variables, is left alone (a script's toolpath sketches have thousands of points, and solving them all
@@ -206,13 +230,60 @@ impl Session {
         }
     }
 
+    fn errors_now(&self) -> Vec<(FeatId, String)> {
+        self.result.features.iter().filter_map(|f| f.error.clone().map(|e| (f.id, e))).collect()
+    }
+
+    /// Whether `name` can run on the document alone while rebuilds are deferred: it changes features,
+    /// sketches or variables and reads no built geometry (a sketch on a plane feature needs the plane's
+    /// frame from a build).
+    pub fn deferrable(name: &str, a: &Value) -> bool {
+        match name {
+            "set_variable" | "sketch_add" | "sketch_constrain" | "add_feature" | "edit_feature" | "delete_feature" | "feature_defaults" => true,
+            "create_sketch" => !matches!(a.get("plane"), Some(Value::Object(o)) if o.get("kind").and_then(|k| k.as_str()) == Some("feature_plane")),
+            _ => false,
+        }
+    }
+
+    /// Build the deferred changes, if any: the status with the feature errors they brought (`ok: false`
+    /// and `new_errors` as a modelling call reports them), or None when nothing was waiting.
+    pub fn flush(&mut self) -> R<Option<Value>> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        let defer = std::mem::replace(&mut self.defer, false);
+        self.dirty = false;
+        let old = self.deferred_from.take().unwrap_or_default();
+        let r = self.rebuild();
+        self.defer = defer;
+        r?;
+        let mut v = self.status();
+        let new: Vec<Value> = self
+            .result
+            .features
+            .iter()
+            .filter_map(|f| f.error.as_ref().filter(|e| !old.iter().any(|o| o.0 == f.id && &o.1 == *e)).map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
+            .collect();
+        if !new.is_empty() {
+            v["ok"] = json!(false);
+            v["new_errors"] = json!(new);
+        }
+        Ok(Some(v))
+    }
+
     fn status(&self) -> Value {
+        if self.dirty {
+            return json!({"deferred": true});
+        }
         let errors: Vec<Value> = self
             .result
             .features
             .iter()
             .filter_map(|f| f.error.as_ref().map(|e| json!({"feature": f.id, "name": self.doc.feature(f.id).map(|x| x.name.clone()), "error": e})))
             .collect();
+        if self.brief {
+            return json!({"part_count": self.result.bodies.len(), "errors": errors, "warnings": self.result.issues.iter().map(|i| json!({"body": [i.body.0, i.body.1], "kind": i.kind, "message": i.describe(), "at": i.at.map(round)})).collect::<Vec<_>>()});
+        }
         json!({
             "parts": self.result.bodies.iter().map(|b| json!({
                 "body": [b.id.0, b.id.1],
@@ -250,6 +321,10 @@ impl Session {
         let empty = json!({});
         let a = if a.is_null() { &empty } else { a };
         check_args(name, a)?;
+        if self.dirty && !Self::deferrable(name, a) {
+            // this call reads the built Part Studio: build the deferred changes first
+            self.flushed = self.flush()?;
+        }
         if !schema::MODELLING_TOOLS.contains(&name) {
             return self.call_guarded(name, a);
         }
@@ -585,6 +660,48 @@ impl Session {
                     angle: a.get("angle").and_then(|w| w.as_f64()).unwrap_or(0.0),
                 });
                 json!({"decal": id, "note": "Decals show in the editor (not in render, STL or STEP)."})
+            }
+            "batch" => {
+                let calls = a.get("calls").and_then(|c| c.as_array()).ok_or("give calls: [{tool, args}, ...]")?.clone();
+                let (defer, brief) = (self.defer, self.brief);
+                self.defer = true;
+                if let Some(p) = a.get("parts").and_then(|p| p.as_bool()) {
+                    self.brief = !p;
+                }
+                let mut results = vec![];
+                let mut stopped = None;
+                for (i, c) in calls.iter().enumerate() {
+                    let name = c.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+                    if name == "batch" {
+                        stopped = Some(json!({"call": i, "error": "a batch can't hold another batch"}));
+                        break;
+                    }
+                    let r = self.call(name, c.get("args").unwrap_or(&json!({})));
+                    if let Some(b) = self.flushed.take() {
+                        results.push(json!({"call": i, "tool": "(build)", "result": b}));
+                    }
+                    match r {
+                        Ok((v, _)) => results.push(json!({"call": i, "tool": name, "result": v})),
+                        Err(e) => {
+                            stopped = Some(json!({"call": i, "tool": name, "error": e}));
+                            break;
+                        }
+                    }
+                }
+                self.defer = defer;
+                let built = if defer { Ok(None) } else { self.flush() };
+                self.brief = brief;
+                let mut v = match built {
+                    Ok(Some(b)) => b,
+                    Ok(None) => self.status(),
+                    Err(e) => json!({"build_error": e}),
+                };
+                v["results"] = json!(results);
+                if let Some(st) = stopped {
+                    v["ok"] = json!(false);
+                    v["stopped_at"] = st;
+                }
+                v
             }
             "set_part" => {
                 let b = a.get("body").and_then(|b| b.as_array()).ok_or("give body [f,i]")?;
@@ -2085,6 +2202,7 @@ pub(crate) fn tools() -> Value {
         {"name": "printability", "description": "3D-printing check of the parts as they sit (Z up, build plate at the lowest point): area of downward faces steeper than the overhang limit (default 45° from vertical, these need supports) and of walls thinner than min_wall (default 0.8 mm), with example points.", "inputSchema": obj(json!({"overhang": {"type": "number"}, "min_wall": {"type": "number"}}), &[])},
         {"name": "send_to_slicer", "description": "Export the parts as STL and slice them with the OrcaSlicer command line (orca-slice: Jonas's fork and SimpleCore presets; the command is the app's 3D printing setting). Returns the G-code path, estimated time, filament grams and layers. Only slices: it never uploads to the printer or starts a print.", "inputSchema": obj(json!({"tolerance": {"type": "number"}, "name": {"type": "string"}, "printer": {"type": "string"}, "process": {"type": "string"}, "filament": {"type": ["string", "array"], "items": {"type": "string"}}, "lane": {"type": "integer"}, "support": {"type": "string", "enum": ["off", "normal", "tree"]}, "set": {"type": "array", "items": {"type": "string"}}, "output": {"type": "string"}}), &[])},
         {"name": "set_part", "description": "Set a part's name, color (#rrggbb or [r,g,b]), material (PLA, ABS, PETG, Nylon, ASA, PC, PLA-CF, PETG-CF, ASA-CF, PET-CF, PPS-CF, PA6-CF, PA12-CF, Aluminium 6061, Aluminium 7075, Steel, Stainless steel 303, Tungsten alloy, Urethane foam, Stainless steel, Brass, Copper, Titanium, Oak, Pine, …: gives mass in the BOM), finish (matte, satin, glossy, metal, glass), hidden, or stock {shape: auto|plate|round, standard: auto|metric|imperial (nearest standard size up) or box (bounding box plus allowances), side and face allowances mm, custom: the stock really used} for its raw stock size (stock_size, BOM).", "inputSchema": obj(json!({"body": {"type": "array"}, "name": {"type": "string"}, "color": {}, "material": {"type": "string"}, "finish": {"type": "string"}, "hidden": {"type": "boolean"}, "stock": {"type": "object"}}), &["body"])},
+        {"name": "batch", "description": "Run a list of calls [{tool, args}, ...] with the Part Studio built once instead of after each: calls that only change the document (create_sketch on an origin plane or face, sketch_add, sketch_constrain, add_feature, edit_feature, delete_feature, set_variable) are not built until a call that reads the geometry (list_geometry, render, set_parts, a sketch on a plane feature, ...) or the end of the batch. Results of the deferred calls say deferred:true instead of listing the parts; a build part way is reported as a call named (build); the result is the final status with new_errors for features the batch left failing. Stops at the first call that fails outright (stopped_at). parts:false leaves the parts list out of the results (part_count instead). Use it for long scripted builds: hundreds of add_feature calls in one batch build once. `rcad run --defer` does the same for a whole script, and --no-parts leaves the parts lists out.", "inputSchema": obj(json!({"calls": {"type": "array", "items": {"type": "object"}}, "parts": {"type": "boolean"}}), &["calls"])},
         {"name": "set_parts", "description": "set_part for many parts at once, with one rebuild: parts is a list of {body, name, color, material, finish, hidden, stock}.", "inputSchema": obj(json!({"parts": {"type": "array"}}), &["parts"])},
         {"name": "add_decal", "description": "Lay a PNG/JPEG image on a flat face (a label or logo), centred on face.point. width in mm (height keeps the image's proportions), angle turns it about the face normal. Shown in the editor; not exported.", "inputSchema": obj(json!({"image": {"type": "string"}, "face": {"type": "object"}, "width": {"type": "number"}, "angle": {"type": "number"}}), &["image", "face"])},
         {"name": "list_geometry", "description": "Faces and edges of the parts with refs ready for add_feature (fillet edges, shell faces, sketch on a face, …), plus normals, lengths and circle centres. Filters: type 'faces'|'edges', body [f,i], box [[xmin,ymin,zmin],[xmax,ymax,zmax]] (ref point inside), normal [x,y,z] (faces facing that way), planar true/false.", "inputSchema": obj(json!({"body": {"type": "array"}, "type": {"type": "string"}, "box": {"type": "array"}, "normal": {"type": "array"}, "planar": {"type": "boolean"}}), &[])},
@@ -2252,7 +2370,10 @@ pub fn mcp_main() {
 /// `rcad run script.json`: a JSON array of {"tool": name, "args": {...}} steps. Relative input
 /// files are also looked for next to the script; outputs go to the working directory. A step that
 /// fails (including a feature that doesn't build) makes the exit status 1; `stop_on_error` stops there.
-pub fn run_script(path: &str, stop_on_error: bool) -> i32 {
+/// With `defer` (`--defer`) the Part Studio is built only before a call that reads it and at the end, and
+/// that build is printed as a step of its own (tool "(build)"); `no_parts` (`--no-parts`) leaves the parts
+/// lists out of the results.
+pub fn run_script(path: &str, stop_on_error: bool, defer: bool, no_parts: bool) -> i32 {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -2273,11 +2394,34 @@ pub fn run_script(path: &str, stop_on_error: bool) -> i32 {
     };
     let mut s = Session::new();
     s.base_dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
+    s.defer = defer;
+    s.brief = no_parts;
     let mut failed_steps = 0;
+    // a build of deferred changes, printed as a step of its own; false when it brought feature errors
+    let report_build = |i: usize, v: Value| -> bool {
+        let bad = failed(&v);
+        if bad {
+            let first = v["new_errors"][0].clone();
+            println!("{}", json!({"step": i, "tool": "(build)", "error": format!("{}: {}", first["name"].as_str().unwrap_or("feature"), first["error"].as_str().unwrap_or("failed")), "result": v}));
+        } else {
+            println!("{}", json!({"step": i, "tool": "(build)", "result": v}));
+        }
+        !bad
+    };
     for (i, st) in steps.iter().enumerate() {
         let name = st.get("tool").and_then(|t| t.as_str()).unwrap_or("");
         let args = st.get("args").cloned().unwrap_or(json!({}));
-        let ok = match s.call(name, &args) {
+        let r = s.call(name, &args);
+        if let Some(b) = s.flushed.take() {
+            if !report_build(i, b) {
+                failed_steps += 1;
+                if stop_on_error {
+                    eprintln!("stopped at step {i} (the build before {name})");
+                    break;
+                }
+            }
+        }
+        let ok = match r {
             Ok((v, _)) if failed(&v) => {
                 let first = v["new_errors"][0].clone();
                 println!("{}", json!({"step": i, "tool": name, "error": format!("{}: {}", first["name"].as_str().unwrap_or("feature"), first["error"].as_str().unwrap_or("failed")), "result": v}));
@@ -2297,6 +2441,20 @@ pub fn run_script(path: &str, stop_on_error: bool) -> i32 {
             if stop_on_error {
                 eprintln!("stopped at step {i} ({name})");
                 break;
+            }
+        }
+    }
+    if s.dirty {
+        match s.flush() {
+            Ok(Some(b)) => {
+                if !report_build(steps.len(), b) {
+                    failed_steps += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("{}", json!({"step": steps.len(), "tool": "(build)", "error": e}));
+                failed_steps += 1;
             }
         }
     }
