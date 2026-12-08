@@ -1176,7 +1176,7 @@ fn insert_panel(app: &mut App, ui: &mut Ui) {
                 }
             });
             if ui
-                .add(egui::Button::image_and_text(icons::image("extrude", 14.0).tint(theme::text()), RichText::new(&name).size(12.5)))
+                .add(egui::Button::image_and_text(icons::image("extrude", 14.0).tint(theme::icon()), RichText::new(&name).size(12.5)))
                 .on_hover_text("Insert an instance")
                 .clicked()
             {
@@ -1199,7 +1199,7 @@ fn insert_panel(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new("Assemblies").color(theme::muted()).size(12.0));
         for (k, name) in subs {
             if ui
-                .add(egui::Button::image_and_text(icons::image("assembly", 14.0).tint(theme::text()), RichText::new(&name).size(12.5)))
+                .add(egui::Button::image_and_text(icons::image("assembly", 14.0).tint(theme::icon()), RichText::new(&name).size(12.5)))
                 .on_hover_text("Insert as a sub-assembly")
                 .clicked()
             {
@@ -1945,7 +1945,7 @@ fn build_scene(app: &App) -> SceneData {
             hover_color: hover_col,
             finish,
             edge_color: edge_col,
-            edge_width: 1.4,
+            edge_width: vp::edge_w(),
         });
         // the hovered edge, thicker and on top
         if let Some(e) = hov.and_then(|h| h.edge).and_then(|ei| m.edges.get(ei)) {
@@ -2544,7 +2544,7 @@ fn relations(app: &mut App, ui: &mut Ui) {
     let rows: Vec<(u64, String)> = a.relations.iter().map(|r| (r.id, r.name.clone())).collect();
     let mut delete = None;
     for (id, name) in rows {
-        let r = ui.add(egui::Button::image_and_text(icons::image("relGear", 14.0).tint(theme::text()), RichText::new(&name).size(12.5)).min_size(egui::vec2(ui.available_width(), 20.0)));
+        let r = ui.add(egui::Button::image_and_text(icons::image("relGear", 14.0).tint(theme::icon()), RichText::new(&name).size(12.5)).min_size(egui::vec2(ui.available_width(), 20.0)));
         r.context_menu(|ui| {
             if ui.button("Delete").clicked() {
                 delete = Some(id);
@@ -2585,10 +2585,10 @@ fn mate_dialog(app: &mut App, ui: &mut Ui, rect: egui::Rect) {
             |ui| {
                 ui.set_width(300.0);
                 ui.horizontal(|ui| {
-                    ui.add(icons::image(m.kind.icon(), 18.0).tint(theme::text()));
+                    ui.add(icons::image(m.kind.icon(), 18.0).tint(theme::icon()));
                     ui.label(RichText::new(&m.name).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::image(icons::image("close", 16.0).tint(theme::text()))).on_hover_text("Cancel (Esc)").clicked() {
+                        if ui.add(egui::Button::image(icons::image("close", 16.0).tint(theme::icon()))).on_hover_text("Cancel (Esc)").clicked() {
                             cancel = true;
                         }
                         if ui.add(egui::Button::image(icons::image("check", 16.0).tint(theme::ok_green()))).on_hover_text("OK (Enter)").clicked() {

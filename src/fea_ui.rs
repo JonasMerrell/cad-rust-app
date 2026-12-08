@@ -1217,7 +1217,7 @@ fn start_ui(app: &mut App, ui: &mut Ui) {
     let label = if up_to_date { "Run again" } else { "Start simulation" };
     // green like Finish sketch while there is something new to solve
     let button = if up_to_date || why.is_some() {
-        egui::Button::image_and_text(icons::image("play", 14.0).tint(theme::text()), RichText::new(label).size(12.5))
+        egui::Button::image_and_text(icons::image("play", 14.0).tint(theme::icon()), RichText::new(label).size(12.5))
     } else {
         egui::Button::image_and_text(icons::image("play", 14.0).tint(Color32::WHITE), RichText::new(label).color(Color32::WHITE).strong().size(12.5)).fill(theme::finish())
     };
@@ -2230,7 +2230,7 @@ fn overlay(app: &mut App, ui: &mut Ui, painter: &egui::Painter, rect: egui::Rect
         egui::Frame::new().fill(theme::window()).stroke(Stroke::new(1.0, theme::border())).corner_radius(6).inner_margin(Margin::symmetric(8, 4)).show(&mut child, |ui| {
             ui.horizontal(|ui| {
                 let icon = if app.fea.playing { "pause" } else { "camSim" };
-                if ui.add(egui::Button::image(icons::image(icon, 16.0).tint(theme::text()))).on_hover_text(if app.fea.playing { "Pause" } else { "Play the result over time" }).clicked() {
+                if ui.add(egui::Button::image(icons::image(icon, 16.0).tint(theme::icon()))).on_hover_text(if app.fea.playing { "Pause" } else { "Play the result over time" }).clicked() {
                     toggle_play(app);
                 }
                 let mut f = app.fea.frame as f64;

@@ -580,6 +580,12 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
 }
 
 fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    if crate::app::vertical_tools() {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 7.0), egui::Sense::hover());
+        ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::border()));
+        add(ui);
+        return;
+    }
     let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 24.0), egui::Sense::hover());
     ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, theme::border()));
     ui.add_space(6.0);

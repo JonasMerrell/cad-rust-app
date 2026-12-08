@@ -105,6 +105,8 @@ pub struct Session {
     pub fitted_asm: HashSet<usize>,
     /// Asked for where no egui context is at hand (command search): done next frame.
     pub toggle_dark: bool,
+    /// A theme picked in the command palette, applied next frame.
+    pub pick_theme: Option<usize>,
     pub screenshot: bool,
     /// Part Studio display: 0 shaded, 1 hidden line, 2 wireframe.
     pub render_mode: u8,
@@ -135,6 +137,7 @@ impl Default for Session {
             prefs_changed: None,
             fitted_asm: HashSet::new(),
             toggle_dark: false,
+            pick_theme: None,
             screenshot: false,
             render_mode: 0,
         }
@@ -334,6 +337,9 @@ impl App {
         }
         if std::mem::take(&mut self.session.toggle_dark) {
             self.set_dark(ctx, !self.dark);
+        }
+        if let Some(i) = self.session.pick_theme.take() {
+            self.set_theme(ctx, i);
         }
         if std::mem::take(&mut self.session.screenshot) {
             self.screenshot(ctx);

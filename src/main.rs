@@ -4,6 +4,7 @@
 
 mod agent;
 mod app;
+mod layout;
 mod asm_anim;
 mod asm_anim_ui;
 mod asm_ui;

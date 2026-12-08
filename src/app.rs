@@ -27,6 +27,15 @@ pub const FEATURE_GROUPS: &[&[&str]] = &[
     &["surfaceExtrude", "surfaceRevolve", "surfaceLoft", "fill", "offsetSurface", "knit"],
     &["sheetMetal", "flange", "tab", "convertSheet", "derived", "heal"],
 ];
+thread_local! {
+    /// Toolbars are being drawn down the Canvas layout's rail: groups stack, labels hide.
+    pub static VERTICAL_TOOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn vertical_tools() -> bool {
+    VERTICAL_TOOLS.with(|v| v.get())
+}
+
 /// Buttons whose label is shown on the desktop toolbar (`jm`).
 pub const PRIMARY: &[&str] = &["sketch"];
 
@@ -163,6 +172,12 @@ pub struct App {
     pub editing_var: Option<(usize, String)>,
     pub path: Option<std::path::PathBuf>,
     pub viewport_rect: egui::Rect,
+    /// Where the side panel (or the floating tree) is this frame; docked dialogs cover it.
+    pub sidebar_rect: Option<egui::Rect>,
+    /// The Ribbon layout's open tab.
+    pub ribbon_tab: usize,
+    /// Features started lately, newest first, for the Command layout's bar.
+    pub recent_cmds: Vec<&'static str>,
     pub nav: Option<crate::viewport::Nav>,
     pub first_fit: bool,
     /// Import features just added whose parts take their names and colours from the file once built.
@@ -244,9 +259,9 @@ pub enum LeftPane {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let dark = load_dark_pref();
-        theme::install_fonts(&cc.egui_ctx);
-        theme::set_dark(&cc.egui_ctx, dark);
+        theme::load_pref(&cc.egui_ctx);
+        crate::layout::load_pref();
+        let dark = theme::is_dark();
         egui_extras::install_image_loaders(&cc.egui_ctx);
         if let Some(rs) = &cc.wgpu_render_state {
             crate::render::Renderer::install(rs);
@@ -281,6 +296,9 @@ impl App {
             editing_var: None,
             path: None,
             viewport_rect: egui::Rect::NOTHING,
+            sidebar_rect: None,
+            ribbon_tab: 0,
+            recent_cmds: vec![],
             nav: None,
             first_fit: true,
             name_imports: vec![],
@@ -632,6 +650,11 @@ impl App {
     }
 
     pub fn start_feature(&mut self, kind: &str) {
+        if let Some(k) = FEATURE_GROUPS.iter().flat_map(|g| g.iter().copied()).find(|k| *k == kind) {
+            self.recent_cmds.retain(|x| *x != k);
+            self.recent_cmds.insert(0, k);
+            self.recent_cmds.truncate(6);
+        }
         if self.sketch.is_some() {
             return;
         }
@@ -1646,7 +1669,7 @@ impl App {
     // ------------------------------------------------------------ toolbar
 
     pub fn tool_button(&self, ui: &mut Ui, icon: &str, label: &str, tip: &str, primary: bool, active: bool, enabled: bool) -> egui::Response {
-        let show_label = primary || self.phone;
+        let show_label = (primary || self.phone) && !vertical_tools();
         let fg = if active { theme::active_text() } else { theme::text() };
         let mut b = if show_label {
             egui::Button::image_and_text(icons::image(icon, 18.0).tint(fg), RichText::new(label).size(12.5).color(fg))
@@ -1664,7 +1687,16 @@ impl App {
     /// A run of toolbar buttons on its own rounded chip.
     pub fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         ui.add_space(5.0);
-        Frame::new().fill(theme::panel_2()).corner_radius(10).inner_margin(Margin::symmetric(3, 1)).show(ui, |ui| {
+        if vertical_tools() {
+            Frame::new().fill(theme::panel_2()).corner_radius(theme::radius() + 2).inner_margin(Margin::symmetric(1, 3)).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    add(ui);
+                });
+            });
+            return;
+        }
+        Frame::new().fill(theme::panel_2()).corner_radius(theme::radius() + 2).inner_margin(Margin::symmetric(3, 1)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 add(ui);
@@ -1685,7 +1717,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), Sense::hover());
                 ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, theme::border()));
             }
-            ui.menu_image_button(icons::image("menu", 18.0).tint(theme::text()), |ui| self.document_menu(ui)).response.on_hover_text("Document menu");
+            ui.menu_image_button(icons::image("menu", 18.0).tint(theme::icon()), |ui| self.document_menu(ui)).response.on_hover_text("Document menu");
             let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled document".into());
             let name = if self.phone && name.chars().count() > 18 { format!("{}…", name.chars().take(17).collect::<String>()) } else { name };
             let r = ui.label(RichText::new(name).family(theme::medium()).size(14.0).color(theme::text()));
@@ -1697,26 +1729,38 @@ impl App {
             if !self.phone {
                 // branch badge: the git branch, or a way to start tracking
                 crate::vcs_ui::badge(self, ui);
+                // layouts without a top toolbar keep undo and redo up here
+                let studio = matches!(self.tab, crate::workspace::Tab::Studio(_));
+                if studio && matches!(crate::layout::get().tools, crate::layout::Tools::Rail | crate::layout::Tools::Command) {
+                    ui.add_space(6.0);
+                    let undo_tip = format!("{} (Ctrl+Z)", self.undo_label());
+                    if ui.add_enabled(self.can_undo(), egui::Button::image(icons::image("undo", 17.0).tint(theme::icon()))).on_hover_text(undo_tip).clicked() {
+                        self.undo();
+                    }
+                    if ui.add_enabled(self.can_redo(), egui::Button::image(icons::image("redo", 17.0).tint(theme::icon()))).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() {
+                        self.redo();
+                    }
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (icon, tip) = if self.dark { ("sun", "Switch to light mode") } else { ("moon", "Switch to dark mode") };
-                if ui.add(egui::Button::image(icons::image(icon, 17.0).tint(theme::text()))).on_hover_text(tip).clicked() {
+                if ui.add(egui::Button::image(icons::image(icon, 17.0).tint(theme::icon()))).on_hover_text(tip).clicked() {
                     self.set_dark(ui.ctx(), !self.dark);
                 }
                 let mode = if self.phone { ("desktop", "Switch to desktop mode") } else { ("phone", "Switch to phone mode") };
-                if ui.add(egui::Button::image(icons::image(mode.0, 17.0).tint(theme::text()))).on_hover_text(mode.1).clicked() {
+                if ui.add(egui::Button::image(icons::image(mode.0, 17.0).tint(theme::icon()))).on_hover_text(mode.1).clicked() {
                     self.phone = !self.phone;
                     self.sidebar_open = !self.phone;
                 }
                 if !self.phone {
-                    ui.menu_image_button(icons::image("globe", 17.0).tint(theme::text()), |ui| crate::web_pages::menu(self, ui))
+                    ui.menu_image_button(icons::image("globe", 17.0).tint(theme::icon()), |ui| crate::web_pages::menu(self, ui))
                         .response
                         .on_hover_text("Web pages: the printer's Mainsail, the CNC's page, …");
                 }
-                if !self.phone && ui.add(egui::Button::image(icons::image("chat", 17.0).tint(theme::text())).selected(self.claude.open)).on_hover_text("Design with Claude (Ctrl+L)").clicked() {
+                if !self.phone && ui.add(egui::Button::image(icons::image("chat", 17.0).tint(theme::icon())).selected(self.claude.open)).on_hover_text("Design with Claude (Ctrl+L)").clicked() {
                     crate::claude_ui::toggle(self);
                 }
-                if ui.add(egui::Button::image(icons::image("search", 17.0).tint(theme::text()))).on_hover_text("Search commands (S, / or Ctrl+K)").clicked() {
+                if ui.add(egui::Button::image(icons::image("search", 17.0).tint(theme::icon()))).on_hover_text("Search commands (S, / or Ctrl+K)").clicked() {
                     crate::palette::open(self);
                 }
                 let (txt, col) = match self.kernel.state {
@@ -1736,10 +1780,21 @@ impl App {
         });
     }
 
+    /// Light or dark: switches to the last theme used of that mode (or the current one's partner).
     pub fn set_dark(&mut self, ctx: &egui::Context, dark: bool) {
-        self.dark = dark;
         theme::set_dark(ctx, dark);
-        save_dark_pref(dark);
+        self.theme_changed();
+    }
+
+    /// Switch to theme `i` of `theme::themes()` and remember it.
+    pub fn set_theme(&mut self, ctx: &egui::Context, i: usize) {
+        theme::set_theme(ctx, i);
+        self.theme_changed();
+    }
+
+    fn theme_changed(&mut self) {
+        self.dark = theme::is_dark();
+        theme::save_pref();
         self.scene_dirty = true;
         self.asm.scene_dirty = true;
     }
@@ -1748,7 +1803,7 @@ impl App {
         ui.set_min_width(240.0);
         let mut action = None;
         let item = |ui: &mut Ui, icon: &str, l: &str, keys: &str| {
-            let b = egui::Button::image_and_text(icons::image(icon, 15.0).tint(theme::text()), l).shortcut_text(RichText::new(keys).color(theme::muted()));
+            let b = egui::Button::image_and_text(icons::image(icon, 15.0).tint(theme::icon()), l).shortcut_text(RichText::new(keys).color(theme::muted()));
             ui.add(b).clicked()
         };
         for (a, icon, l, keys) in [("home", "home", "Home (recent documents)", ""), ("new", "file", "New document", "Ctrl+N"), ("project", "folder", "New project…", ""), ("open", "folder", "Open…", "Ctrl+O"), ("remote", "desktop", "Open from another computer…", "")] {
@@ -1760,7 +1815,7 @@ impl App {
         let recent: Vec<std::path::PathBuf> = self.home.recents.iter().take(10).map(|r| r.path.clone()).collect();
         let mut open_recent = None;
         ui.add_enabled_ui(!recent.is_empty(), |ui| {
-            ui.menu_image_text_button(icons::image("history", 15.0).tint(theme::text()), "Open recent", |ui| {
+            ui.menu_image_text_button(icons::image("history", 15.0).tint(theme::icon()), "Open recent", |ui| {
                 for p in &recent {
                     let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
@@ -1776,7 +1831,7 @@ impl App {
                 ui.close();
             }
         }
-        ui.menu_image_text_button(icons::image("export", 15.0).tint(theme::text()), "Export", |ui| {
+        ui.menu_image_text_button(icons::image("export", 15.0).tint(theme::icon()), "Export", |ui| {
             let in_asm = matches!(self.tab, crate::workspace::Tab::Assembly(_));
             for (a, l) in [("step", "STEP"), ("step-one", "STEP as one body"), ("iges", "IGES"), ("stl", "STL"), ("obj", "OBJ"), ("web", "Web viewer (HTML)"), ("png", "Screenshot PNG")] {
                 if a == "step-one" && !in_asm {
@@ -1794,17 +1849,17 @@ impl App {
                 }
             }
         });
-        if ui.add(egui::Button::image_and_text(icons::image("printer", 15.0).tint(theme::text()), "Print in OrcaSlicer")).on_hover_text("Open the selected parts (or all in sight) in OrcaSlicer as STEP. Sending a part again updates it there.").clicked() {
+        if ui.add(egui::Button::image_and_text(icons::image("printer", 15.0).tint(theme::icon()), "Print in OrcaSlicer")).on_hover_text("Open the selected parts (or all in sight) in OrcaSlicer as STEP. Sending a part again updates it there.").clicked() {
             action = Some("orca");
             ui.close();
         }
-        if ui.add(egui::Button::image_and_text(icons::image("printer", 15.0).tint(theme::text()), "Send to slicer")).on_hover_text(format!("Slice the parts with {} (the G-code's folder opens; nothing is sent to the printer)", if self.print.slicer.trim().is_empty() { "orca-slice" } else { self.print.slicer.trim() })).clicked() {
+        if ui.add(egui::Button::image_and_text(icons::image("printer", 15.0).tint(theme::icon()), "Send to slicer")).on_hover_text(format!("Slice the parts with {} (the G-code's folder opens; nothing is sent to the printer)", if self.print.slicer.trim().is_empty() { "orca-slice" } else { self.print.slicer.trim() })).clicked() {
             action = Some("send");
             ui.close();
         }
-        ui.menu_image_text_button(icons::image("printer", 15.0).tint(theme::text()), "3D printing settings", |ui| self.print_settings_ui(ui));
-        ui.menu_image_text_button(icons::image("globe", 15.0).tint(theme::text()), "Web pages", |ui| crate::web_pages::menu(self, ui));
-        ui.menu_image_text_button(icons::image("view", 15.0).tint(theme::text()), "View", |ui| self.view_items(ui));
+        ui.menu_image_text_button(icons::image("printer", 15.0).tint(theme::icon()), "3D printing settings", |ui| self.print_settings_ui(ui));
+        ui.menu_image_text_button(icons::image("globe", 15.0).tint(theme::icon()), "Web pages", |ui| crate::web_pages::menu(self, ui));
+        ui.menu_image_text_button(icons::image("view", 15.0).tint(theme::icon()), "View", |ui| self.view_items(ui));
         ui.separator();
         ui.add_enabled_ui(self.can_undo(), |ui| {
             if item(ui, "undo", &self.undo_label(), "Ctrl+Z") {
@@ -1819,13 +1874,24 @@ impl App {
             }
         });
         ui.separator();
-        ui.menu_image_text_button(icons::image("settings", 15.0).tint(theme::text()), "Preferences", |ui| {
+        ui.menu_image_text_button(icons::image("settings", 15.0).tint(theme::icon()), "Preferences", |ui| {
             ui.set_min_width(220.0);
             let (icon, l) = if self.dark { ("sun", "Light mode") } else { ("moon", "Dark mode") };
-            if ui.add(egui::Button::image_and_text(icons::image(icon, 15.0).tint(theme::text()), l)).clicked() {
+            if ui.add(egui::Button::image_and_text(icons::image(icon, 15.0).tint(theme::icon()), l)).clicked() {
                 self.set_dark(ui.ctx(), !self.dark);
                 ui.close();
             }
+            ui.menu_image_text_button(icons::image("palette", 15.0).tint(theme::icon()), format!("Theme: {}", theme::current().name), |ui| {
+                if let Some(i) = theme_picker(ui) {
+                    self.set_theme(ui.ctx(), i);
+                }
+            });
+            let lay = &crate::layout::LAYOUTS[crate::layout::chosen()];
+            ui.menu_image_text_button(icons::image("configurations", 15.0).tint(theme::icon()), format!("Layout: {}", lay.name), |ui| {
+                if let Some(i) = crate::layout::picker(ui) {
+                    crate::layout::set(i);
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("Interface zoom");
                 let mut z = ui.ctx().zoom_factor();
@@ -1922,7 +1988,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(1.0, 4.0);
             if ui
-                .add(egui::Button::image(icons::image("features", 18.0).tint(theme::text())).min_size(egui::vec2(26.0, 26.0)))
+                .add(egui::Button::image(icons::image("features", 18.0).tint(theme::icon())).min_size(egui::vec2(26.0, 26.0)))
                 .on_hover_text("Show or hide the feature list")
                 .clicked()
             {
@@ -1931,7 +1997,7 @@ impl App {
             ui.add_space(4.0);
             let undo_tip = format!("{} (Ctrl+Z)", self.undo_label());
             if ui
-                .add_enabled(self.can_undo(), egui::Button::image(icons::image("undo", 18.0).tint(theme::text())).min_size(egui::vec2(26.0, 26.0)))
+                .add_enabled(self.can_undo(), egui::Button::image(icons::image("undo", 18.0).tint(theme::icon())).min_size(egui::vec2(26.0, 26.0)))
                 .on_hover_text(&undo_tip)
                 .on_disabled_hover_text("Undo (Ctrl+Z): nothing to undo yet")
                 .clicked()
@@ -1939,7 +2005,7 @@ impl App {
                 self.undo();
             }
             if ui
-                .add_enabled(self.can_redo(), egui::Button::image(icons::image("redo", 18.0).tint(theme::text())).min_size(egui::vec2(26.0, 26.0)))
+                .add_enabled(self.can_redo(), egui::Button::image(icons::image("redo", 18.0).tint(theme::icon())).min_size(egui::vec2(26.0, 26.0)))
                 .on_hover_text("Redo (Ctrl+Shift+Z)")
                 .on_disabled_hover_text("Redo (Ctrl+Shift+Z): nothing to redo")
                 .clicked()
@@ -1967,12 +2033,12 @@ impl App {
                     if ui.add(b).on_hover_text("Finish sketch (Enter)").clicked() {
                         crate::sketcher::finish(self);
                     }
-                    let ex = egui::Button::image_and_text(icons::image("extrude", 18.0).tint(theme::text()), RichText::new("Extrude").size(12.5)).min_size(egui::vec2(26.0, 26.0));
+                    let ex = egui::Button::image_and_text(icons::image("extrude", 18.0).tint(theme::icon()), RichText::new("Extrude").size(12.5)).min_size(egui::vec2(26.0, 26.0));
                     if ui.add(ex).on_hover_text("Finish the sketch and extrude its regions (Shift+E)").clicked() {
                         self.extrude_from_sketch();
                     }
                     if ui
-                        .add(egui::Button::image(icons::image("close", 18.0).tint(theme::text())).min_size(egui::vec2(26.0, 26.0)))
+                        .add(egui::Button::image(icons::image("close", 18.0).tint(theme::icon())).min_size(egui::vec2(26.0, 26.0)))
                         .on_hover_text("Discard this sketch session's changes")
                         .clicked()
                     {
@@ -2009,7 +2075,7 @@ impl App {
                     Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(resp.rect.width());
                         for k in &matches {
-                            if ui.add(egui::Button::image_and_text(icons::image(k, 16.0).tint(theme::text()), doc::kind_label(k)).frame(false)).clicked() {
+                            if ui.add(egui::Button::image_and_text(icons::image(k, 16.0).tint(theme::icon()), doc::kind_label(k)).frame(false)).clicked() {
                                 start = Some(*k);
                             }
                         }
@@ -2180,6 +2246,157 @@ impl App {
                     }
                 }
             }
+        });
+    }
+
+    /// The side panel's content for the current tab.
+    fn side_content(&mut self, ui: &mut Ui) {
+        match self.tab {
+            crate::workspace::Tab::Assembly(_) => crate::asm_ui::sidebar(self, ui),
+            crate::workspace::Tab::Drawing(_) => crate::drawing_ui::sidebar(self, ui),
+            crate::workspace::Tab::Cam(_) => crate::cam_ui::sidebar(self, ui),
+            crate::workspace::Tab::Sim(_) => crate::fea_ui::sidebar(self, ui),
+            crate::workspace::Tab::Pcb(_) => crate::pcb_ui::sidebar(self, ui),
+            _ => self.sidebar(ui),
+        }
+    }
+
+    /// The Canvas layout's feature tree: a card floating over the viewport's left side.
+    fn floating_tree(&mut self, ui: &mut Ui) {
+        let vr = self.viewport_rect;
+        if !vr.is_positive() {
+            return;
+        }
+        let w = self.side_w.min(vr.width() * 0.45);
+        // the upper part of the viewport, leaving the hint line and the model's lower half clear
+        let h = (vr.height() * 0.62).max(260.0).min(vr.height() - 20.0);
+        let at = vr.min + egui::vec2(10.0, 10.0);
+        self.sidebar_rect = Some(egui::Rect::from_min_size(at, egui::vec2(w, h)));
+        egui::Area::new(egui::Id::new("floating-tree")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(theme::window())
+                .stroke(Stroke::new(1.0, theme::border()))
+                .corner_radius(theme::look().window_radius)
+                .shadow(ui.visuals().popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.set_height(h);
+                    ui.set_max_width(w);
+                    self.side_content(ui);
+                });
+        });
+    }
+
+    /// The Ribbon layout's toolbar: a row of tabs (Create, Modify, Pattern, …) over the chosen tab's
+    /// tools, labelled. While sketching it shows the sketch toolbar.
+    fn ribbon(&mut self, ui: &mut Ui) {
+        if self.sketch.is_some() {
+            ui.horizontal(|ui| {
+                crate::layout::ribbon_tab(ui, "Sketch", true);
+            });
+            self.toolbar(ui);
+            return;
+        }
+        let ready = self.kernel_ready();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, (name, _)) in crate::layout::RIBBON.iter().enumerate() {
+                if crate::layout::ribbon_tab(ui, name, self.ribbon_tab == i).clicked() {
+                    self.ribbon_tab = i;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.tool_search(ui);
+                ui.add_space(6.0);
+                if ui.add_enabled(self.can_redo(), egui::Button::image(icons::image("redo", 16.0).tint(theme::icon()))).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() {
+                    self.redo();
+                }
+                let undo_tip = format!("{} (Ctrl+Z)", self.undo_label());
+                if ui.add_enabled(self.can_undo(), egui::Button::image(icons::image("undo", 16.0).tint(theme::icon()))).on_hover_text(undo_tip).clicked() {
+                    self.undo();
+                }
+            });
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::border()));
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let (_, kinds) = crate::layout::RIBBON[self.ribbon_tab.min(crate::layout::RIBBON.len() - 1)];
+            for kind in kinds {
+                let label = doc::kind_label(kind);
+                let tip = match shortcut(kind) {
+                    Some(s) => format!("{label} ({s})"),
+                    None => label.to_string(),
+                };
+                if crate::layout::ribbon_button(ui, kind, label, &tip, ready).clicked() {
+                    self.start_feature(kind);
+                }
+            }
+        });
+    }
+
+    /// The Canvas layout's left rail: the panel switches, then every tool as an icon
+    /// (the sketch tools while sketching).
+    fn tool_rail(&mut self, ui: &mut Ui) {
+        self.rail(ui);
+        let y = ui.cursor().top() + 3.0;
+        ui.painter().hline(egui::Rangef::new(ui.max_rect().left() + 8.0, ui.max_rect().right() - 8.0), y, Stroke::new(1.0, theme::border()));
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().id_salt("tool-rail").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            VERTICAL_TOOLS.with(|v| v.set(true));
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                if self.sketch.is_some() {
+                    let b = egui::Button::image(icons::image("check", 18.0).tint(Color32::WHITE)).fill(theme::finish()).min_size(egui::vec2(30.0, 30.0));
+                    if ui.add(b).on_hover_text("Finish sketch (Enter)").clicked() {
+                        crate::sketcher::finish(self);
+                    }
+                    if ui.add(egui::Button::image(icons::image("close", 18.0).tint(theme::icon())).min_size(egui::vec2(30.0, 30.0))).on_hover_text("Discard this sketch session's changes").clicked() {
+                        crate::sketcher::cancel(self);
+                    }
+                    if self.sketch.is_some() {
+                        crate::sketcher::toolbar(self, ui);
+                    }
+                } else {
+                    // the common groups as icons; the rest behind a "More" button
+                    let ready = self.kernel_ready();
+                    for group in &FEATURE_GROUPS[..4] {
+                        Self::group(ui, |ui| {
+                            for kind in *group {
+                                let label = doc::kind_label(kind);
+                                let tip = match shortcut(kind) {
+                                    Some(s) => format!("{label} ({s})"),
+                                    None => label.to_string(),
+                                };
+                                if self.tool_button(ui, kind, label, &tip, false, false, ready).clicked() {
+                                    self.start_feature(kind);
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(5.0);
+                    let mut start = None;
+                    ui.menu_image_button(icons::image("plus", 18.0).tint(theme::icon()), |ui| {
+                        for group in &FEATURE_GROUPS[4..] {
+                            for kind in *group {
+                                if ui.add_enabled(ready, egui::Button::image_and_text(icons::image(kind, 16.0).tint(theme::icon()), doc::kind_label(kind))).clicked() {
+                                    start = Some(*kind);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                        }
+                    })
+                    .response
+                    .on_hover_text("More tools: surfaces, sheet metal, moves and repairs");
+                    if let Some(k) = start {
+                        self.start_feature(k);
+                    }
+                }
+            });
+            VERTICAL_TOOLS.with(|v| v.set(false));
         });
     }
 
@@ -2848,7 +3065,7 @@ impl App {
             }
         }
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::image_and_text(icons::image("heal", 14.0).tint(theme::text()), "Heal parts")).on_hover_text("Add a Heal feature: removes tiny edges and faces and closes small gaps").clicked() {
+            if ui.add(egui::Button::image_and_text(icons::image("heal", 14.0).tint(theme::icon()), "Heal parts")).on_hover_text("Add a Heal feature: removes tiny edges and faces and closes small gaps").clicked() {
                 self.picks = issues.iter().map(|i| Ref::Body { body: i.body }).collect::<Vec<_>>();
                 self.picks.dedup();
                 self.start_feature("heal");
@@ -3399,28 +3616,28 @@ impl App {
         let mut toggle_group = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.menu_image_button(icons::image("plus", 16.0).tint(theme::text()), |ui| {
-                if ui.add(egui::Button::image_and_text(icons::image("partStudio", 15.0).tint(theme::text()), "Part Studio")).clicked() {
+            ui.menu_image_button(icons::image("plus", 16.0).tint(theme::icon()), |ui| {
+                if ui.add(egui::Button::image_and_text(icons::image("partStudio", 15.0).tint(theme::icon()), "Part Studio")).clicked() {
                     action = Some(("new-studio", Tab::Studio(0)));
                     ui.close();
                 }
-                if ui.add(egui::Button::image_and_text(icons::image("assembly", 15.0).tint(theme::text()), "Assembly")).clicked() {
+                if ui.add(egui::Button::image_and_text(icons::image("assembly", 15.0).tint(theme::icon()), "Assembly")).clicked() {
                     action = Some(("new-assembly", Tab::Studio(0)));
                     ui.close();
                 }
-                if ui.add(egui::Button::image_and_text(icons::image("drawing", 15.0).tint(theme::text()), "Drawing")).clicked() {
+                if ui.add(egui::Button::image_and_text(icons::image("drawing", 15.0).tint(theme::icon()), "Drawing")).clicked() {
                     action = Some(("new-drawing", Tab::Studio(0)));
                     ui.close();
                 }
-                if ui.add(egui::Button::image_and_text(icons::image("cam", 15.0).tint(theme::text()), "Manufacture")).clicked() {
+                if ui.add(egui::Button::image_and_text(icons::image("cam", 15.0).tint(theme::icon()), "Manufacture")).clicked() {
                     action = Some(("new-cam", Tab::Studio(0)));
                     ui.close();
                 }
-                if ui.add(egui::Button::image_and_text(icons::image("simulation", 15.0).tint(theme::text()), "Simulation")).clicked() {
+                if ui.add(egui::Button::image_and_text(icons::image("simulation", 15.0).tint(theme::icon()), "Simulation")).clicked() {
                     action = Some(("new-sim", Tab::Studio(0)));
                     ui.close();
                 }
-                if ui.add(egui::Button::image_and_text(icons::image("pcb", 15.0).tint(theme::text()), "PCB")).clicked() {
+                if ui.add(egui::Button::image_and_text(icons::image("pcb", 15.0).tint(theme::icon()), "PCB")).clicked() {
                     action = Some(("new-pcb", Tab::Studio(0)));
                     ui.close();
                 }
@@ -3956,7 +4173,7 @@ impl App {
                     self.model_tools(ui);
                     self.view_toggles(ui);
                     Self::group(ui, |ui| {
-                        ui.menu_image_button(icons::image("menu", 18.0).tint(theme::text()), |ui| self.document_menu(ui));
+                        ui.menu_image_button(icons::image("menu", 18.0).tint(theme::icon()), |ui| self.document_menu(ui));
                     });
                 }
             });
@@ -4051,57 +4268,84 @@ impl eframe::App for App {
         }
 
         // panels are cards on a canvas; the header and the tab bar sit on the canvas itself
+        crate::layout::set_phone(self.phone);
+        let lay = crate::layout::get();
+        let studio = matches!(self.tab, crate::workspace::Tab::Studio(_));
+        // the tool placement is for Part Studios; other tabs keep the top toolbar, and the
+        // command layout shows the sketch toolbar while sketching
+        let tools = match lay.tools {
+            crate::layout::Tools::Command if self.sketch.is_some() => crate::layout::Tools::Top,
+            t if studio => t,
+            _ => crate::layout::Tools::Top,
+        };
+        let tree = if self.phone { crate::layout::Tree::Left } else { lay.tree };
         ui.painter().rect_filled(ui.max_rect(), 0.0, theme::canvas());
         let header = Frame::new().fill(theme::canvas()).inner_margin(Margin { left: 12, right: 10, top: 5, bottom: 0 });
         egui::Panel::top("header").frame(header).resizable(false).show_separator_line(false).show(ui, |ui| self.header(ui));
-        let bar = theme::card(theme::panel(), Margin { left: 8, right: 8, top: 4, bottom: 4 });
-        egui::Panel::top("toolbar").frame(bar).resizable(false).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("tabs")
-            .frame(Frame::new().fill(theme::canvas()).inner_margin(Margin { left: 4, right: 8, top: 0, bottom: 4 }))
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.tabs_ui(ui));
+        let tabs_frame = |top: bool| Frame::new().fill(theme::canvas()).inner_margin(Margin { left: 4, right: 8, top: if top { 2 } else { 0 }, bottom: if top { 0 } else { 4 } });
+        if lay.tabs_top {
+            egui::Panel::top("tabs").frame(tabs_frame(true)).resizable(false).show_separator_line(false).show(ui, |ui| self.tabs_ui(ui));
+        }
+        match tools {
+            crate::layout::Tools::Top => {
+                let bar = theme::card(theme::panel(), Margin { left: 8, right: 8, top: 4, bottom: 4 });
+                egui::Panel::top("toolbar").frame(bar).resizable(false).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
+            }
+            crate::layout::Tools::Ribbon => {
+                let bar = theme::card(theme::panel(), Margin { left: 8, right: 8, top: 2, bottom: 4 });
+                egui::Panel::top("toolbar").frame(bar).resizable(false).show_separator_line(false).show(ui, |ui| self.ribbon(ui));
+            }
+            crate::layout::Tools::Rail | crate::layout::Tools::Command => {}
+        }
+        if !lay.tabs_top {
+            egui::Panel::bottom("tabs").frame(tabs_frame(false)).resizable(false).show_separator_line(false).show(ui, |ui| self.tabs_ui(ui));
+        }
         if self.phone {
             egui::Panel::bottom("dock").frame(Frame::new().fill(theme::panel()).inner_margin(Margin::same(4))).resizable(false).show(ui, |ui| self.dock(ui));
         }
-        if !self.phone && matches!(self.tab, crate::workspace::Tab::Studio(_)) {
+        if !self.phone && studio {
             let rail = Frame::new().fill(theme::canvas());
-            egui::Panel::left("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| self.rail(ui));
+            if tools == crate::layout::Tools::Rail {
+                egui::Panel::left("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(46.0).show(ui, |ui| self.tool_rail(ui));
+            } else if tree == crate::layout::Tree::Right {
+                egui::Panel::right("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| self.rail(ui));
+            } else {
+                egui::Panel::left("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| self.rail(ui));
+            }
         }
-        if self.sidebar_open && !self.phone {
+        self.sidebar_rect = None;
+        let docked_tree = tree != crate::layout::Tree::Floating || !studio;
+        if self.sidebar_open && !self.phone && docked_tree {
             let side = theme::card(theme::panel(), Margin::ZERO);
             // one width for every tab: the panel keeps what the user dragged it to
-            let switched = self.side_tab != Some(self.tab);
             self.side_tab = Some(self.tab);
-            let _ = switched;
-            let panel = egui::Panel::left("sidebar").frame(side).resizable(false).show_separator_line(false).exact_size(self.side_w);
+            let right = tree == crate::layout::Tree::Right;
+            let panel = if right { egui::Panel::right("sidebar") } else { egui::Panel::left("sidebar") };
+            let panel = panel.frame(side).resizable(false).show_separator_line(false).exact_size(self.side_w);
             let r = panel.show(ui, |ui| {
                 // content may not widen the panel
                 ui.set_max_width(ui.available_width());
-                match self.tab {
-                    crate::workspace::Tab::Assembly(_) => crate::asm_ui::sidebar(self, ui),
-                    crate::workspace::Tab::Drawing(_) => crate::drawing_ui::sidebar(self, ui),
-                    crate::workspace::Tab::Cam(_) => crate::cam_ui::sidebar(self, ui),
-                    crate::workspace::Tab::Sim(_) => crate::fea_ui::sidebar(self, ui),
-                    crate::workspace::Tab::Pcb(_) => crate::pcb_ui::sidebar(self, ui),
-                    _ => self.sidebar(ui),
-                }
+                self.sidebar_rect = Some(ui.max_rect());
+                self.side_content(ui);
             });
-            // drag the panel's right edge to resize it
-            let edge = egui::Rect::from_min_max(egui::pos2(r.response.rect.right() - 3.0, r.response.rect.top()), egui::pos2(r.response.rect.right() + 3.0, r.response.rect.bottom()));
+            // drag the panel's inner edge to resize it
+            let x = if right { r.response.rect.left() } else { r.response.rect.right() };
+            let edge = egui::Rect::from_min_max(egui::pos2(x - 3.0, r.response.rect.top()), egui::pos2(x + 3.0, r.response.rect.bottom()));
             let h = ui.interact(edge, egui::Id::new("sidebar-resize"), Sense::drag());
             if h.hovered() || h.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if h.dragged() {
-                self.side_w = (self.side_w + h.drag_delta().x).clamp(190.0, 520.0);
+                let d = h.drag_delta().x;
+                self.side_w = (self.side_w + if right { -d } else { d }).clamp(190.0, 520.0);
             }
         }
         crate::claude_ui::panel(self, ui);
         // the viewport is a card too: inset from the canvas edges, corners rounded below
-        let gap = if self.phone { 0 } else { theme::CARD_GAP };
-        let side_card = self.sidebar_open && !self.phone;
-        let cframe = Frame::new().outer_margin(Margin { left: if side_card { 0 } else { gap }, right: gap, top: 0, bottom: gap });
+        let gap = if self.phone || (lay.full_bleed && studio) { 0 } else { theme::card_gap() };
+        let side_card = self.sidebar_open && !self.phone && docked_tree;
+        let (lm, rm) = if tree == crate::layout::Tree::Right { (gap, if side_card { 0 } else { gap }) } else { (if side_card { 0 } else { gap }, gap) };
+        let cframe = Frame::new().outer_margin(Margin { left: lm, right: rm, top: 0, bottom: gap });
         let central = egui::CentralPanel::no_frame().frame(cframe).show(ui, |ui| match self.tab {
             crate::workspace::Tab::Assembly(_) => crate::asm_ui::viewport(self, ui),
             crate::workspace::Tab::Drawing(_) => crate::drawing_ui::show(self, ui),
@@ -4110,18 +4354,34 @@ impl eframe::App for App {
             crate::workspace::Tab::Pcb(_) => crate::pcb_ui::viewport(self, ui),
             _ => {
                 crate::viewport::show(self, ui);
+                // the floating tree: a panel over the viewport's left side
+                if !docked_tree && self.sidebar_open && !self.phone && self.sketch.is_none() {
+                    self.floating_tree(ui);
+                }
                 if self.dialog.is_some() {
                     crate::dialog::show(self, ui);
                 }
                 crate::script_ui::window(self, ui.ctx());
             }
         });
-        if gap > 0 {
+        if !self.phone && gap > 0 {
             let r = central.response.rect;
-            theme::round_corners(&ui.painter_at(r), r, theme::CARD_RADIUS as f32);
+            theme::round_corners(&ui.painter_at(r), r, theme::card_radius() as f32);
+        }
+        let command = tools == crate::layout::Tools::Command && studio && self.dialog.is_none();
+        if command {
+            let recent = self.recent_cmds.clone();
+            match crate::layout::command_bar(ui, central.response.rect, &self.picks, self.kernel_ready(), &recent) {
+                Some("") => crate::palette::open(self),
+                Some(k) => self.start_feature(k),
+                None => {}
+            }
         }
         if !self.phone && !matches!(self.tab, crate::workspace::Tab::Drawing(_)) {
-            self.hint_ui(&ctx, central.response.rect);
+            let r = central.response.rect;
+            // above the command bar when there is one
+            let r = if command { egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.max.y - 56.0)) } else { r };
+            self.hint_ui(&ctx, r);
         }
         crate::palette::window(self, &ctx);
         crate::vcs_ui::frame(self, &ctx);
@@ -4143,6 +4403,52 @@ impl eframe::App for App {
 }
 
 // ---------------------------------------------------------------- widgets
+
+/// The theme list: a swatch, the name and a line on each, the current one ticked.
+/// Returns the theme clicked.
+pub fn theme_picker(ui: &mut Ui) -> Option<usize> {
+    ui.set_min_width(330.0);
+    let cur = theme::current_index();
+    let mut picked = None;
+    for dark in [false, true] {
+        ui.label(RichText::new(if dark { "DARK" } else { "LIGHT" }).family(theme::medium()).size(10.5).color(theme::muted()));
+        for (i, t) in theme::themes().iter().enumerate().filter(|(_, t)| t.dark == dark) {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
+            let p = ui.painter();
+            if i == cur {
+                p.rect_filled(rect, CornerRadius::same(theme::radius()), theme::sel_fill());
+            } else if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(theme::radius()), theme::panel_2());
+            }
+            // swatch: canvas, a panel card with an accent bar, and the viewport colours
+            let sw = egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 6.0), egui::vec2(46.0, 28.0));
+            let r = CornerRadius::same(t.look.card_radius.min(6));
+            p.rect_filled(sw, r, t.canvas);
+            let card = egui::Rect::from_min_size(sw.min + egui::vec2(3.0, 3.0), egui::vec2(14.0, 22.0));
+            p.rect_filled(card, CornerRadius::same(t.look.radius.min(3)), t.pal.panel);
+            p.rect_filled(egui::Rect::from_min_size(card.min + egui::vec2(2.0, 4.0), egui::vec2(10.0, 3.0)), 1.0, t.pal.accent);
+            p.rect_filled(egui::Rect::from_min_size(card.min + egui::vec2(2.0, 10.0), egui::vec2(8.0, 2.0)), 1.0, t.pal.text);
+            p.rect_filled(egui::Rect::from_min_size(card.min + egui::vec2(2.0, 15.0), egui::vec2(9.0, 2.0)), 1.0, t.pal.muted);
+            let view = egui::Rect::from_min_max(egui::pos2(card.right() + 3.0, sw.top() + 3.0), sw.max - egui::vec2(3.0, 3.0));
+            p.rect_filled(view, CornerRadius::same(t.look.radius.min(3)), t.vp.background);
+            p.circle_filled(view.center(), 6.0, t.vp.body);
+            p.circle_stroke(view.center(), 6.0, Stroke::new(1.2, t.vp.edge));
+            p.circle_filled(view.center() + egui::vec2(6.5, -6.0), 2.5, t.vp.picked);
+            p.rect_stroke(sw, r, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+            let x = sw.right() + 10.0;
+            let name = if i == cur { format!("{}  ✔", t.name) } else { t.name.to_string() };
+            p.text(egui::pos2(x, rect.top() + 7.0), egui::Align2::LEFT_TOP, name, egui::FontId::new(theme::body_size(), theme::medium()), theme::text());
+            let blurb = ui.painter().layout(t.blurb.to_string(), egui::FontId::proportional(10.5), theme::muted(), rect.right() - x - 6.0);
+            let clipped = ui.painter().with_clip_rect(rect);
+            clipped.galley(egui::pos2(x, rect.top() + 22.0), blurb, theme::muted());
+            if resp.on_hover_text(t.blurb).clicked() {
+                picked = Some(i);
+            }
+        }
+        ui.add_space(4.0);
+    }
+    picked
+}
 
 /// Modifiers held with this frame's key presses (more reliable than the
 /// end-of-frame state when press and release arrive together).
@@ -4197,13 +4503,28 @@ pub(crate) fn eye_toggle(ui: &mut Ui, row: &egui::Response, x: f32, hidden: bool
 }
 
 fn tree_row(ui: &mut Ui, indent: u8, icon: &str, name: &str, picked: bool, rolled: bool, suppressed: bool, hidden: bool, error: Option<&str>) -> egui::Response {
-    let h = 28.0;
+    let look = theme::look();
+    let h = look.row_h;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
     let p = ui.painter();
+    let rr = CornerRadius::same(theme::radius());
     if picked {
-        p.rect_filled(rect, CornerRadius::same(8), theme::sel_fill());
+        match look.tree_sel {
+            theme::TreeSel::Fill => {
+                p.rect_filled(rect, rr, theme::sel_fill());
+            }
+            theme::TreeSel::Bar => {
+                p.rect_filled(rect, rr, theme::sel_fill());
+                let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 4.0), egui::vec2(3.0, h - 8.0));
+                p.rect_filled(bar, CornerRadius::same(2), theme::accent());
+            }
+            theme::TreeSel::Outline => {
+                p.rect_filled(rect, rr, theme::sel_fill());
+                p.rect_stroke(rect.shrink(0.5), rr, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
+            }
+        }
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(8), theme::panel_2());
+        p.rect_filled(rect, rr, theme::panel_2());
     }
     let alpha = if rolled { 0.4 } else { 1.0 };
     let col = |c: Color32| c.gamma_multiply(alpha);
@@ -4213,6 +4534,8 @@ fn tree_row(ui: &mut Ui, indent: u8, icon: &str, name: &str, picked: bool, rolle
         theme::error_soft()
     } else if hidden {
         theme::muted()
+    } else if look.accent_tree_icons {
+        theme::accent()
     } else {
         theme::lerp(theme::text(), theme::muted(), 0.45)
     };
@@ -4221,7 +4544,7 @@ fn tree_row(ui: &mut Ui, indent: u8, icon: &str, name: &str, picked: bool, rolle
     if suppressed || hidden {
         color = color.gamma_multiply(0.6);
     }
-    let font = egui::FontId::proportional(12.5);
+    let font = egui::FontId::proportional(theme::body_size());
     let galley = ui.painter().layout_no_wrap(name.to_string(), font, col(color));
     let tp = egui::pos2(x0 + 22.0, rect.center().y - galley.size().y / 2.0);
     if suppressed {
@@ -4237,9 +4560,9 @@ fn tree_row(ui: &mut Ui, indent: u8, icon: &str, name: &str, picked: bool, rolle
 
 /// A document tab in the bottom bar: icon and name, the active one raised.
 fn tab_button(ui: &mut Ui, icon: &str, name: &str, active: bool) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
+    let font = egui::FontId::proportional(theme::body_size());
     let col = if active { theme::text() } else { theme::muted() };
-    let font = if active { egui::FontId::new(12.5, theme::medium()) } else { font };
+    let font = if active { egui::FontId::new(theme::body_size(), theme::medium()) } else { font };
     let g = ui.painter().layout_no_wrap(name.to_string(), font, col);
     let w = (g.size().x + 46.0).max(120.0);
     // dragging moves the tab along the bar
@@ -4250,10 +4573,10 @@ fn tab_button(ui: &mut Ui, icon: &str, name: &str, active: bool) -> egui::Respon
     if active {
         let mut sh = theme::card_shadow();
         sh.blur = 6;
-        p.add(sh.as_shape(pill, CornerRadius::same(12)));
-        p.rect_filled(pill, CornerRadius::same(12), theme::panel());
+        p.add(sh.as_shape(pill, CornerRadius::same(theme::radius() + 4)));
+        p.rect_filled(pill, CornerRadius::same(theme::radius() + 4), theme::panel());
     } else if resp.hovered() {
-        p.rect_filled(pill, CornerRadius::same(12), theme::lerp(theme::canvas(), theme::panel(), 0.5));
+        p.rect_filled(pill, CornerRadius::same(theme::radius() + 4), theme::lerp(theme::canvas(), theme::panel(), 0.5));
     }
     let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(15.0, 15.0));
     icons::image(icon, 15.0).tint(if active { theme::accent() } else { col }).paint_at(ui, ir);
@@ -4266,9 +4589,9 @@ fn group_toggle(ui: &mut Ui, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 32.0), Sense::click());
     let pill = rect.shrink2(egui::vec2(2.0, 5.0));
     if on {
-        ui.painter().rect_filled(pill, CornerRadius::same(8), theme::lerp(theme::canvas(), theme::accent(), 0.18));
+        ui.painter().rect_filled(pill, CornerRadius::same(theme::radius()), theme::lerp(theme::canvas(), theme::accent(), 0.18));
     } else if resp.hovered() {
-        ui.painter().rect_filled(pill, CornerRadius::same(8), theme::lerp(theme::canvas(), theme::panel(), 0.5));
+        ui.painter().rect_filled(pill, CornerRadius::same(theme::radius()), theme::lerp(theme::canvas(), theme::panel(), 0.5));
     }
     let ir = egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0));
     icons::image("configurations", 15.0).tint(if on { theme::accent() } else { theme::muted() }).paint_at(ui, ir);
@@ -4284,7 +4607,7 @@ fn group_header(ui: &mut Ui, label: &str, n: usize, open: bool) -> egui::Respons
     let p = ui.painter();
     let chip = rect.shrink2(egui::vec2(2.0, 7.0));
     let fill = if resp.hovered() { theme::lerp(theme::canvas(), theme::panel(), 0.7) } else { theme::lerp(theme::canvas(), theme::panel(), 0.35) };
-    p.rect_filled(chip, CornerRadius::same(9), fill);
+    p.rect_filled(chip, CornerRadius::same(theme::radius() + 1), fill);
     let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 13.0, rect.center().y), egui::vec2(12.0, 12.0));
     icons::image(if open { "chevronDown" } else { "chevronRight" }, 12.0).tint(theme::muted()).paint_at(ui, ir);
     ui.painter().galley(egui::pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0), g, theme::muted());
@@ -4295,7 +4618,7 @@ fn group_header(ui: &mut Ui, label: &str, n: usize, open: bool) -> egui::Respons
 fn disclosure_row(ui: &mut Ui, label: &str, open: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), theme::panel_2());
+        ui.painter().rect_filled(rect, CornerRadius::same(theme::radius()), theme::panel_2());
     }
     let ir = egui::Rect::from_center_size(egui::pos2(rect.min.x + 12.0, rect.center().y), egui::vec2(14.0, 14.0));
     icons::image(if open { "chevronDown" } else { "chevronRight" }, 14.0).tint(theme::muted()).paint_at(ui, ir);
@@ -4332,26 +4655,6 @@ pub fn fmt_volume(mm3: f64, u: Units) -> String {
 
 pub fn fmt_area(mm2: f64, u: Units) -> String {
     format!("{} {}²", crate::expr::trim(mm2 / u.scale().powi(2), 3), u.label())
-}
-
-/// Light or dark: `CAD_THEME=dark|light` wins, then the saved choice; light by default.
-fn load_dark_pref() -> bool {
-    if let Ok(t) = std::env::var("CAD_THEME") {
-        return t.eq_ignore_ascii_case("dark");
-    }
-    pref_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.trim() == "dark").unwrap_or(false)
-}
-
-fn save_dark_pref(dark: bool) {
-    if let Some(p) = pref_path() {
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, if dark { "dark" } else { "light" });
-    }
-}
-
-fn pref_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("cad-rust-app").join("theme"))
 }
 
 #[allow(dead_code)]

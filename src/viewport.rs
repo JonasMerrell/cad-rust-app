@@ -732,7 +732,7 @@ fn build_scene(app: &App) -> SceneData {
             } else if hov {
                 (rgba(vp::hover(), 1.0), 3.0)
             } else {
-                (rgba(vp::edge(), 1.0), 1.4)
+                (rgba(vp::edge(), 1.0), vp::edge_w())
             };
             let pts: Vec<Vec3> = e.pts.iter().map(|p| Vec3::from(*p)).collect();
             if picked {
@@ -1021,8 +1021,7 @@ pub fn view_cube(app: &mut App, ui: &Ui, rect: egui::Rect) {
             let pts: Vec<Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|(a, b)| proj(n + u * *a + v * *b)).collect();
             let hovered = spot.is_none() && hover.map(|h| point_in_quad(h, &pts)).unwrap_or(false);
             let shade = 0.86 + 0.14 * facing;
-            let (base, edge) =
-                if crate::theme::is_dark() { (crate::theme::hex(0x46505d), crate::theme::hex(0x7a8696)) } else { (crate::theme::hex(0xeef1f5), crate::theme::hex(0x9aa5b2)) };
+            let (base, edge) = (vp::cube(), vp::cube_edge());
             let fill = if hovered { crate::theme::lerp(base, pal.accent, 0.35) } else { base.gamma_multiply(shade).to_opaque() };
             p.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::new(1.0, edge)));
             if facing > 0.3 {

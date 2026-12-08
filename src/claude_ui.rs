@@ -254,22 +254,22 @@ fn header(app: &mut App, ui: &mut Ui) {
         ui.add(crate::icons::image("chat", 17.0).tint(theme::accent()));
         ui.label(RichText::new(app.claude.settings.assistant()).family(theme::medium()).size(14.0).color(theme::text()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(egui::Button::image(crate::icons::image("close", 15.0).tint(theme::text()))).on_hover_text("Close").clicked() {
+            if ui.add(egui::Button::image(crate::icons::image("close", 15.0).tint(theme::icon()))).on_hover_text("Close").clicked() {
                 app.claude.open = false;
             }
             let c = &mut app.claude;
             if c.configured()
-                && ui.add(egui::Button::image(crate::icons::image("properties", 15.0).tint(theme::text())).selected(c.settings_open)).on_hover_text("Account and model").clicked()
+                && ui.add(egui::Button::image(crate::icons::image("properties", 15.0).tint(theme::icon())).selected(c.settings_open)).on_hover_text("Account and model").clicked()
             {
                 c.settings_open = !c.settings_open;
             }
-            if !c.entries.is_empty() && !c.busy && ui.add(egui::Button::image(crate::icons::image("plus", 15.0).tint(theme::text()))).on_hover_text("New chat").clicked() {
+            if !c.entries.is_empty() && !c.busy && ui.add(egui::Button::image(crate::icons::image("plus", 15.0).tint(theme::icon()))).on_hover_text("New chat").clicked() {
                 new_chat(c);
             }
             if c.configured()
                 && !c.busy
                 && (!c.chats.is_empty() || c.list_open)
-                && ui.add(egui::Button::image(crate::icons::image("history", 15.0).tint(theme::text())).selected(c.list_open)).on_hover_text("Earlier chats").clicked()
+                && ui.add(egui::Button::image(crate::icons::image("history", 15.0).tint(theme::icon())).selected(c.list_open)).on_hover_text("Earlier chats").clicked()
             {
                 c.list_open = !c.list_open;
                 c.confirm_delete = None;
@@ -670,7 +670,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
                     let ready = !c.input.trim().is_empty() || has_sketch || !c.attachments.is_empty();
                     go = (ui.add_enabled(ready, egui::Button::new("Send")).clicked() || enter) && ready;
                     if ui
-                        .add(egui::Button::image(crate::icons::image("importFile", 15.0).tint(theme::text())))
+                        .add(egui::Button::image(crate::icons::image("importFile", 15.0).tint(theme::icon())))
                         .on_hover_text("Attach files or pictures (or drop them on the chat, or paste)")
                         .clicked()
                     {

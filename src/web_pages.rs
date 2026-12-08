@@ -258,7 +258,7 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
     let mut open = None;
     for (i, p) in pages.iter().enumerate() {
         let empty = p.url.trim().is_empty();
-        let b = egui::Button::image_and_text(crate::icons::image("globe", 15.0).tint(theme::text()), &p.name);
+        let b = egui::Button::image_and_text(crate::icons::image("globe", 15.0).tint(theme::icon()), &p.name);
         let r = ui.add(b).on_hover_text(if empty { "No address yet: click to fill it in".to_string() } else { p.url.clone() });
         if r.clicked() {
             open = Some(i);
@@ -269,7 +269,7 @@ pub fn menu(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("No pages yet").color(theme::muted()));
     }
     ui.separator();
-    if ui.add(egui::Button::image_and_text(crate::icons::image("settings", 15.0).tint(theme::text()), "Edit web pages…")).clicked() {
+    if ui.add(egui::Button::image_and_text(crate::icons::image("settings", 15.0).tint(theme::icon()), "Edit web pages…")).clicked() {
         app.web.edit_open = true;
         ui.close();
     }
@@ -384,7 +384,7 @@ fn hint_ui(app: &mut App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .add(egui::Button::image_and_text(crate::icons::image("globe", 15.0).tint(theme::text()), format!("Open {}", p.name)))
+                            .add(egui::Button::image_and_text(crate::icons::image("globe", 15.0).tint(theme::icon()), format!("Open {}", p.name)))
                             .on_hover_text(format!("{} (only opens the page; nothing is uploaded)", p.url))
                             .clicked()
                         {
