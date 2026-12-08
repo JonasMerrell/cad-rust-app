@@ -4303,14 +4303,17 @@ impl eframe::App for App {
         if self.phone {
             egui::Panel::bottom("dock").frame(Frame::new().fill(theme::panel()).inner_margin(Margin::same(4))).resizable(false).show(ui, |ui| self.dock(ui));
         }
-        if !self.phone && studio {
+        let asm_tab = matches!(self.tab, crate::workspace::Tab::Assembly(_));
+        if !self.phone && (studio || asm_tab) {
             let rail = Frame::new().fill(theme::canvas());
-            if tools == crate::layout::Tools::Rail {
+            // an Assembly's rail picks its side panel's pages (structure, motion, bill of materials)
+            let side_rail = |app: &mut Self, ui: &mut Ui| if asm_tab { crate::asm_ui::rail(app, ui) } else { app.rail(ui) };
+            if studio && tools == crate::layout::Tools::Rail {
                 egui::Panel::left("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(46.0).show(ui, |ui| self.tool_rail(ui));
             } else if tree == crate::layout::Tree::Right {
-                egui::Panel::right("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| self.rail(ui));
+                egui::Panel::right("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| side_rail(self, ui));
             } else {
-                egui::Panel::left("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| self.rail(ui));
+                egui::Panel::left("rail").frame(rail).resizable(false).show_separator_line(false).exact_size(42.0).show(ui, |ui| side_rail(self, ui));
             }
         }
         self.sidebar_rect = None;
@@ -4506,26 +4509,7 @@ fn tree_row(ui: &mut Ui, indent: u8, icon: &str, name: &str, picked: bool, rolle
     let look = theme::look();
     let h = look.row_h;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
-    let p = ui.painter();
-    let rr = CornerRadius::same(theme::radius());
-    if picked {
-        match look.tree_sel {
-            theme::TreeSel::Fill => {
-                p.rect_filled(rect, rr, theme::sel_fill());
-            }
-            theme::TreeSel::Bar => {
-                p.rect_filled(rect, rr, theme::sel_fill());
-                let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 4.0), egui::vec2(3.0, h - 8.0));
-                p.rect_filled(bar, CornerRadius::same(2), theme::accent());
-            }
-            theme::TreeSel::Outline => {
-                p.rect_filled(rect, rr, theme::sel_fill());
-                p.rect_stroke(rect.shrink(0.5), rr, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
-            }
-        }
-    } else if resp.hovered() {
-        p.rect_filled(rect, rr, theme::panel_2());
-    }
+    crate::tree_ui::paint_bg(ui, rect, picked, resp.hovered());
     let alpha = if rolled { 0.4 } else { 1.0 };
     let col = |c: Color32| c.gamma_multiply(alpha);
     let x0 = rect.min.x + 6.0 + indent as f32 * 18.0;
@@ -4537,7 +4521,7 @@ fn tree_row(ui: &mut Ui, indent: u8, icon: &str, name: &str, picked: bool, rolle
     } else if look.accent_tree_icons {
         theme::accent()
     } else {
-        theme::lerp(theme::text(), theme::muted(), 0.45)
+        crate::tree_ui::tree_icon()
     };
     icons::image(icon, 16.0).tint(col(icol)).paint_at(ui, icon_rect);
     let mut color = if error.is_some() { theme::error_soft() } else { theme::text() };

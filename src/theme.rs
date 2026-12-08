@@ -887,6 +887,11 @@ pub mod vp {
     }
 }
 
+/// Amber for warnings (built with problems), readable on light and dark panels.
+pub fn warn() -> Color32 {
+    if is_dark() { hex(0xe0a83a) } else { hex(0xb26a00) }
+}
+
 pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))

@@ -75,8 +75,15 @@ pub struct CamUi {
     pub page: Page,
     /// Folded work tree branches.
     folded: std::collections::HashSet<&'static str>,
-    /// Height of the work tree above the properties (0: not dragged yet).
-    tree_h: f32,
+    /// The settings of the picked operation, tool or setup node are open (a dialog over the model, or
+    /// the side panel in layouts with docked dialogs).
+    pub props_open: bool,
+    /// The operation and tool picked last frame, so a new pick (here, in the viewport, a new operation) opens its settings.
+    seen: (Option<u64>, Option<u64>),
+    /// Work tree branches that start folded and have been opened (tools, setup nodes).
+    opened: std::collections::HashSet<&'static str>,
+    /// The operation being dragged to a new place in the list.
+    drag_op: Option<u64>,
     /// Where the simulation card was last frame, so drags on it don't turn the view.
     sim_card: Option<egui::Rect>,
 }
@@ -576,6 +583,20 @@ pub fn shortcuts(app: &mut App, ctx: &egui::Context) {
     if ctx.egui_wants_keyboard_input() || crate::app::key_mods(ctx).0 {
         return;
     }
+    if pressed(Key::Escape) && app.cam.props_open {
+        app.cam.props_open = false;
+        app.cam.pick_edges = None;
+    }
+    // Alt+↑/↓ moves the picked operation
+    if ctx.input(|i| i.modifiers.alt) {
+        if let Some(id) = app.cam.sel_op {
+            if pressed(Key::ArrowUp) {
+                apply_op_action(app, "up", id);
+            } else if pressed(Key::ArrowDown) {
+                apply_op_action(app, "down", id);
+            }
+        }
+    }
     if pressed(Key::Space) && app.cam.sim_on {
         app.cam.playing = !app.cam.playing;
     }
@@ -618,9 +639,16 @@ pub(crate) fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.painter().hline(r.x_range(), y, Stroke::new(1.0, theme::border()));
 }
 
+/// A field's width: `max`, or what is left of the row when the panel is narrower.
+fn fw(ui: &Ui, max: f32) -> f32 {
+    (ui.available_width() - 28.0).clamp(40.0, max)
+}
+
 pub(crate) fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized([96.0, 18.0], egui::Label::new(RichText::new(label).color(theme::muted()).size(12.0)).truncate());
+        // a narrow panel gives the label less room, not the field
+        let w = (ui.available_width() * 0.36).clamp(64.0, 96.0);
+        ui.add_sized([w, 18.0], egui::Label::new(RichText::new(label).color(theme::muted()).size(12.0)).truncate());
         add(ui);
     });
 }
@@ -669,45 +697,39 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.label("No Manufacture tab");
         return;
     };
-    // the work tree on top, the picked node's settings below, split by a bar to drag
-    let full = ui.available_height();
-    if app.cam.tree_h <= 0.0 {
-        app.cam.tree_h = (full * 0.42).max(160.0);
+    // a pick that is gone (deleted, undone) is dropped
+    if app.cam.sel_op.is_some_and(|id| cam(app).and_then(|c| c.op(id)).is_none()) {
+        app.cam.sel_op = None;
     }
-    let h = app.cam.tree_h.clamp(90.0, (full - 140.0).max(90.0));
-    let w = ui.available_width();
-    ui.allocate_ui(egui::vec2(w, h), |ui| {
-        ui.set_min_height(h);
+    if app.cam.sel_tool.is_some_and(|id| cam(app).and_then(|c| c.tool(id)).is_none()) {
+        app.cam.sel_tool = None;
+    }
+    // a new pick of an operation or tool (here, in the simulation's problem list, a new operation) opens its settings
+    let now = (app.cam.sel_op, app.cam.sel_tool);
+    if now != app.cam.seen {
+        if now.0.is_some() || now.1.is_some() {
+            app.cam.props_open = true;
+        }
+        app.cam.seen = now;
+    }
+    // layouts with docked dialogs (and phones) show the settings in place of the tree, like a feature dialog
+    let docked = app.phone || crate::layout::get().docked_dialog;
+    if app.cam.props_open && docked {
+        props_body(app, ui, true, f32::INFINITY);
+    } else {
         egui::ScrollArea::vertical().id_salt("cam-tree").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin { left: 6, right: 6, top: 8, bottom: 6 }).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 1.0;
                 work_tree(app, ui);
             });
         });
-    });
-    let (bar, resp) = ui.allocate_exact_size(egui::vec2(w, 7.0), Sense::drag());
-    let col = if resp.hovered() || resp.dragged() { theme::accent() } else { theme::border() };
-    ui.painter().hline(bar.x_range(), bar.center().y, Stroke::new(1.0, col));
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
-    if resp.dragged() {
-        app.cam.tree_h = (h + resp.drag_delta().y).clamp(90.0, (full - 140.0).max(90.0));
-    }
-    egui::ScrollArea::vertical().id_salt("cam-props").auto_shrink([false, false]).show(ui, |ui| {
-        let op = app.cam.sel_op.filter(|&id| cam(app).and_then(|c| c.op(id)).is_some());
-        let tool = app.cam.sel_tool.filter(|&id| cam(app).and_then(|c| c.tool(id)).is_some());
-        if let Some(id) = op {
-            section(ui, "Operation", |ui| op_params(app, ui, id));
-        } else if let Some(id) = tool {
-            section(ui, "Tool", |ui| tool_params(app, ui, id));
-        } else {
-            let page = app.cam.page;
-            section(ui, page.title(), |ui| setup_ui(app, ui, page));
+        if app.cam.props_open {
+            props_window(app, ui.ctx());
         }
-    });
+    }
     // a pick of another node ends picking edges for a deburr
-    if app.cam.pick_edges.is_some() && app.cam.pick_edges != app.cam.sel_op {
+    if app.cam.pick_edges.is_some() && (app.cam.pick_edges != app.cam.sel_op || !app.cam.props_open) {
         app.cam.pick_edges = None;
     }
     // (when the tree opened another setup, `before` is the one left, not an edit of this one)
@@ -716,113 +738,262 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// One row of the work tree: fold arrow, icon, name and a muted note on the right.
-/// `trail` is room kept at the right for buttons (shown when hovered or picked, or always with `keep`);
-/// returns the row, whether its arrow was clicked and where the buttons go.
-#[allow(clippy::too_many_arguments)]
-fn tree_row(
-    ui: &mut Ui,
-    depth: u8,
-    fold: Option<bool>,
-    icon: &str,
-    name: &str,
-    note: &str,
-    sel: bool,
-    dim: bool,
-    trail: f32,
-    keep: bool,
-) -> (egui::Response, bool, Option<egui::Rect>) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
-    let over = ui.rect_contains_pointer(rect);
-    let p = ui.painter_at(rect);
-    if sel {
-        p.rect_filled(rect, 6.0, theme::sel_fill());
-    } else if over {
-        p.rect_filled(rect, 6.0, theme::panel_2());
+/// What the settings show: an operation, a tool or a page of the setup; its icon and title.
+fn props_title(app: &App) -> (&'static str, String) {
+    let c = cam(app);
+    if let Some(o) = app.cam.sel_op.and_then(|id| c?.op(id)) {
+        return (kind_icon(o.kind), o.name.clone());
     }
-    let x0 = rect.left() + 4.0 + depth as f32 * 16.0;
-    let arrow = egui::Rect::from_min_size(egui::pos2(x0, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
-    if let Some(open) = fold {
-        icons::image(if open { "chevronDown" } else { "chevronRight" }, 12.0).tint(theme::muted()).paint_at(ui, arrow);
+    if let Some(t) = app.cam.sel_tool.and_then(|id| c?.tool(id)) {
+        return ("camTools", format!("T{} {}", t.number, t.name));
     }
-    let ic = egui::Rect::from_min_size(egui::pos2(x0 + 15.0, rect.center().y - 8.0), egui::vec2(16.0, 16.0));
-    let fg = if dim { theme::muted() } else { theme::text() };
-    icons::image(icon, 16.0).tint(if dim { theme::muted() } else { theme::lerp(theme::text(), theme::muted(), 0.35) }).paint_at(ui, ic);
-    let room = if trail > 0.0 && (keep || over || sel) { trail } else { 0.0 };
-    let right = rect.right() - 6.0 - room;
-    // the name comes first; the note gets what is left, shortened to fit
-    let tp = egui::pos2(ic.right() + 6.0, rect.center().y);
-    let clip = egui::Rect::from_min_max(rect.min, egui::pos2(right.max(tp.x), rect.bottom()));
-    let g = p.layout_no_wrap(name.to_string(), egui::FontId::proportional(12.5), fg);
-    let end = tp.x + g.size().x;
-    let pos = egui::pos2(tp.x, tp.y - g.size().y / 2.0);
-    p.with_clip_rect(clip).galley(pos, g, fg);
-    if dim && fold.is_none() {
-        p.with_clip_rect(clip).hline(egui::Rangef::new(tp.x, end.min(clip.right())), rect.center().y, Stroke::new(1.0, theme::muted()));
-    }
-    if !note.is_empty() && room == 0.0 {
-        let font = egui::FontId::proportional(11.5);
-        let space = right - end - 10.0;
-        let mut text = note.to_string();
-        let mut g = p.layout_no_wrap(text.clone(), font.clone(), theme::muted());
-        while g.size().x > space && !text.is_empty() {
-            text.pop();
-            g = p.layout_no_wrap(format!("{}…", text.trim_end()), font.clone(), theme::muted());
-        }
-        if !text.is_empty() {
-            p.galley(egui::pos2(right - g.size().x, rect.center().y - g.size().y / 2.0), g, theme::muted());
-        }
-    }
-    let arrow_hit = fold.is_some() && resp.clicked() && resp.interact_pointer_pos().map(|q| q.x < arrow.right() + 3.0).unwrap_or(false);
-    let slot = (room > 0.0).then(|| egui::Rect::from_min_max(egui::pos2(rect.right() - 4.0 - room, rect.top()), egui::pos2(rect.right() - 4.0, rect.bottom())));
-    (resp, arrow_hit, slot)
+    let icon = match app.cam.page {
+        Page::Part => "camSetup",
+        Page::Stock => "cube",
+        Page::WorkZero => "origin",
+        Page::Fixtures => "fix",
+        Page::Machine => "cam",
+    };
+    let title = if app.cam.page == Page::Part { c.map(|c| c.name.clone()).unwrap_or_default() } else { app.cam.page.title().to_string() };
+    (icon, title)
 }
 
-/// Widgets in a tree row's button slot, right to left.
-fn in_slot<R>(ui: &mut Ui, slot: egui::Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)), add).inner
+/// The settings over the model's top-left corner, like a Part Studio feature dialog.
+fn props_window(app: &mut App, ctx: &egui::Context) {
+    let rect = app.viewport_rect;
+    if !rect.is_positive() {
+        return;
+    }
+    // below the cycle-time label, above the playback strip
+    let max_h = (rect.height() - 40.0 - if app.cam.sim_on { 110.0 } else { 20.0 }).max(160.0);
+    egui::Area::new(egui::Id::new("cam-settings")).order(egui::Order::Middle).fixed_pos(rect.min + egui::vec2(10.0, 40.0)).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(theme::window())
+            .stroke(Stroke::new(1.0, theme::border()))
+            .corner_radius(theme::look().window_radius)
+            .shadow(ui.visuals().window_shadow)
+            .inner_margin(Margin { left: 12, right: 10, top: 10, bottom: 10 })
+            .show(ui, |ui| {
+                ui.set_width(330.0);
+                props_body(app, ui, false, max_h);
+            });
+    });
+}
+
+/// The settings: a title row (icon, name, close), then the operation's, tool's or setup page's fields.
+fn props_body(app: &mut App, ui: &mut Ui, docked: bool, max_h: f32) {
+    let (icon, title) = props_title(app);
+    let mut close = false;
+    let head = |ui: &mut Ui, close: &mut bool| {
+        ui.horizontal(|ui| {
+            if docked {
+                if ui
+                    .add(egui::Button::image(icons::image("chevronRight", 14.0).tint(theme::icon()).rotate(std::f32::consts::PI, egui::Vec2::splat(0.5))).frame(false))
+                    .on_hover_text("Back to the operations (Esc)")
+                    .clicked()
+                {
+                    *close = true;
+                }
+            }
+            ui.add(icons::image(icon, 18.0).tint(theme::icon()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::image(icons::image("close", 16.0).tint(theme::icon())).frame(false)).on_hover_text("Close (Esc)").clicked() {
+                    *close = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&title).family(theme::medium()).size(13.0)).truncate()).on_hover_text(&title);
+                });
+            });
+        });
+    };
+    let body = |app: &mut App, ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        let op = app.cam.sel_op.filter(|&id| cam(app).and_then(|c| c.op(id)).is_some());
+        let tool = app.cam.sel_tool.filter(|&id| cam(app).and_then(|c| c.tool(id)).is_some());
+        if let Some(id) = op {
+            op_params(app, ui, id);
+        } else if let Some(id) = tool {
+            tool_params(app, ui, id);
+        } else {
+            let page = app.cam.page;
+            setup_ui(app, ui, page);
+        }
+    };
+    if docked {
+        egui::Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 4 }).show(ui, |ui| head(ui, &mut close));
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::border()));
+        egui::ScrollArea::vertical().id_salt("cam-props").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 10 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                body(app, ui)
+            });
+        });
+    } else {
+        head(ui, &mut close);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt("cam-props").max_height(max_h - 40.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.set_width(ui.available_width() - 6.0);
+            body(app, ui)
+        });
+    }
+    if close {
+        app.cam.props_open = false;
+    }
+}
+
+/// Whether a toolpath warning is only a note (what the feed schedule did, the power budget), not a problem.
+pub(crate) fn is_note(w: &str) -> bool {
+    w.starts_with("feed schedule") || w.starts_with("power budget") || w.ends_with("slowed down")
 }
 
 fn small_icon(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> bool {
-    ui.add_enabled(enabled, egui::Button::image(icons::image(icon, 13.0).tint(theme::muted())).frame(false)).on_hover_text(tip).clicked()
+    crate::tree_ui::icon_button(ui, icon, tip, enabled).clicked()
 }
 
-/// The setups, and under the open one its part, stock, work zero, fixtures, machine, tools and operations.
+/// A foldable branch's header in the work tree. `closed_by_default` branches start folded.
+fn branch(app: &mut App, ui: &mut Ui, key: &'static str, closed_by_default: bool, title: &str, count: Option<usize>, summary: &str, bw: f32) -> (bool, Option<egui::Rect>) {
+    let open = if closed_by_default { app.cam.opened.contains(key) } else { !app.cam.folded.contains(key) };
+    ui.add_space(4.0);
+    let (r, slot) = crate::tree_ui::header(ui, title, count, summary, None, Some(open), bw);
+    if r.clicked() {
+        let set = if closed_by_default { &mut app.cam.opened } else { &mut app.cam.folded };
+        if !set.remove(key) {
+            set.insert(key);
+        }
+    }
+    (open, slot)
+}
+
+/// The setups as cards; under the open one its operations, tools and setup nodes.
 fn work_tree(app: &mut App, ui: &mut Ui) {
     let Some(ci) = cam_index(app) else { return };
-    let names: Vec<(String, usize)> = app.ws.cams.iter().map(|c| (c.name.clone(), c.ops.iter().filter(|o| !o.suppressed).count())).collect();
     let mut go = None;
-    for (i, (name, n)) in names.iter().enumerate() {
-        if i != ci {
-            let note = format!("{n} op{}", if *n == 1 { "" } else { "s" });
-            let (r, _, _) = tree_row(ui, 0, Some(false), "camSetup", name, &note, false, false, 0.0, false);
-            if r.on_hover_text("Open this setup").clicked() {
+    for i in 0..app.ws.cams.len() {
+        let active = i == ci;
+        if setup_card(app, ui, i, active) {
+            if active {
+                pick_page(app, Page::Part);
+            } else {
                 go = Some(i);
             }
-            continue;
         }
-        let open = !app.cam.folded.contains("setup");
-        let picked = app.cam.sel_op.is_none() && app.cam.sel_tool.is_none();
-        // the setup row stands for its part: which Part Studio, which way up
-        let c = &app.ws.cams[ci];
-        let studio = app.ws.studios.get(c.studio).map(|s| s.name.clone()).unwrap_or_default();
-        let note = if c.jaws_of.is_empty() { format!("{studio} · {} up", c.orient) } else { format!("jaws of {}", c.jaws_of) };
-        let (r, arrow, _) = tree_row(ui, 0, Some(open), "camSetup", name, &note, picked && app.cam.page == Page::Part, false, 0.0, false);
-        if arrow {
-            fold(app, "setup");
-        } else if r.clicked() {
-            pick_page(app, Page::Part);
-        }
-        if open {
-            setup_nodes(app, ui);
-            tools_ui(app, ui);
+        if active && !app.cam.folded.contains("setup") {
             ops_ui(app, ui);
+            tools_ui(app, ui);
+            setup_nodes(app, ui);
+            ui.add_space(8.0);
         }
     }
     if let Some(i) = go {
         app.switch_tab(Tab::Cam(i));
         sync_setup(app);
     }
+}
+
+/// A setup's card: fold arrow, name and chips for its work offset, stock, cycle time, operations and
+/// warnings. Returns whether it was clicked (not on the arrow).
+fn setup_card(app: &mut App, ui: &mut Ui, i: usize, active: bool) -> bool {
+    let c = &app.ws.cams[i];
+    let open = active && !app.cam.folded.contains("setup");
+    let mut chips: Vec<(String, Option<egui::Color32>)> = vec![(format!("G{}", 53 + c.wcs() as u32), None)];
+    if !c.jaws_of.is_empty() {
+        chips.push((format!("jaws of {}", c.jaws_of), None));
+    } else if !c.follows.is_empty() {
+        chips.push((format!("from {}", c.follows), None));
+    } else if let (true, Some(p)) = (active, app.cam.part.as_ref()) {
+        let (lo, hi) = cam_paths::stock_box(c, p);
+        let e = hi - lo;
+        let r = |v: f64| cam::fmt_mm((v * 10.0).round() / 10.0);
+        chips.push((format!("{}×{}×{} {}", r(e.x), r(e.y), r(e.z), short_material(&c.stock.material)), None));
+    } else {
+        chips.push((c.stock.material.clone(), None));
+    }
+    if active && !app.cam.paths.is_empty() {
+        chips.push((fmt_time(cam_paths::cycle_time(c, &app.cam.paths)), None));
+    }
+    let n = c.ops.iter().filter(|o| !o.suppressed).count();
+    chips.push((format!("{n} op{}", if n == 1 { "" } else { "s" }), None));
+    if active {
+        let warned = app.cam.paths.iter().filter(|p| c.op(p.op).is_some_and(|o| !o.suppressed) && p.warnings.iter().any(|w| !is_note(w))).count();
+        if warned > 0 {
+            chips.push((format!("{warned} with warnings"), Some(theme::warn())));
+        }
+    }
+    let name = c.name.clone();
+    let picked = active && app.cam.props_open && app.cam.sel_op.is_none() && app.cam.sel_tool.is_none() && app.cam.page == Page::Part;
+
+    // lay the chips out first to know the card's height
+    let w = ui.available_width();
+    let font = egui::FontId::proportional(theme::look().small);
+    let galleys: Vec<_> = chips.iter().map(|(t, col)| ui.painter().layout_no_wrap(t.clone(), font.clone(), col.unwrap_or(theme::muted()))).collect();
+    let (x0, chip_h, gap) = (34.0, 19.0, 4.0);
+    let mut lines = 1;
+    let mut x = x0;
+    for g in &galleys {
+        let cw = g.size().x + 12.0;
+        if x + cw > w - 6.0 && x > x0 {
+            lines += 1;
+            x = x0;
+        }
+        x += cw + gap;
+    }
+    let row_h = theme::look().row_h;
+    let h = row_h + lines as f32 * (chip_h + gap) + 4.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+    let over = ui.rect_contains_pointer(rect);
+    let p = ui.painter();
+    let rr = theme::radius() + 2;
+    if picked {
+        p.rect_filled(rect, rr, theme::sel_fill());
+    } else if active || over {
+        p.rect_filled(rect, rr, theme::panel_2());
+    }
+    let cy = rect.top() + row_h / 2.0;
+    let arrow = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, cy - 6.0), egui::vec2(12.0, 12.0));
+    icons::image(if open { "chevronDown" } else { "chevronRight" }, 12.0).tint(theme::muted()).paint_at(ui, arrow);
+    let ic = egui::Rect::from_min_size(egui::pos2(rect.left() + 19.0, cy - 8.0), egui::vec2(16.0, 16.0));
+    icons::image("camSetup", 16.0).tint(if active { theme::accent() } else { crate::tree_ui::tree_icon() }).paint_at(ui, ic);
+    let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), egui::FontId::new(theme::body_size(), theme::medium()), theme::text());
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - ic.right() - 12.0).max(1.0));
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(egui::pos2(ic.right() + 6.0, cy - g.size().y / 2.0), g, theme::text());
+    let chip_fill = if active || over || picked { theme::panel() } else { theme::panel_2() };
+    let mut x = rect.left() + x0;
+    let mut y = rect.top() + row_h;
+    for (g, (_, col)) in galleys.into_iter().zip(&chips) {
+        let cw = g.size().x + 12.0;
+        if x + cw > rect.right() - 6.0 && x > rect.left() + x0 {
+            x = rect.left() + x0;
+            y += chip_h + gap;
+        }
+        let cr = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, chip_h));
+        p.rect_filled(cr, 5, chip_fill);
+        if col.is_some() {
+            p.rect_stroke(cr, 5, Stroke::new(1.0, theme::lerp(chip_fill, theme::warn(), 0.5)), egui::StrokeKind::Inside);
+        }
+        let tc = col.unwrap_or(theme::muted());
+        p.galley(egui::pos2(x + 6.0, cr.center().y - g.size().y / 2.0), g, tc);
+        x += cw + gap;
+    }
+    let resp = resp.on_hover_text(if active { format!("{name}\nClick for the setup's settings") } else { format!("{name}\nOpen this setup") });
+    let on_arrow = resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| q.x < arrow.right() + 3.0 && q.y < rect.top() + row_h);
+    if active && on_arrow {
+        fold(app, "setup");
+        return false;
+    }
+    resp.clicked()
+}
+
+/// "Aluminium 6061" → "Al 6061" for the setup card.
+fn short_material(m: &str) -> String {
+    let m = m.trim();
+    for (long, short) in [("Aluminium", "Al"), ("Aluminum", "Al"), ("Stainless steel", "SS"), ("Steel", "Steel"), ("Brass", "Brass")] {
+        if let Some(rest) = m.strip_prefix(long) {
+            return format!("{short}{rest}");
+        }
+    }
+    m.to_string()
 }
 
 fn fold(app: &mut App, key: &'static str) {
@@ -835,10 +1006,12 @@ fn pick_page(app: &mut App, page: Page) {
     app.cam.page = page;
     app.cam.sel_op = None;
     app.cam.sel_tool = None;
+    app.cam.props_open = true;
+    app.cam.seen = (None, None);
     app.cam.scene_dirty = true;
 }
 
-/// The setup's own nodes, each noting what it is set to.
+/// The setup's own nodes (stock, work zero, fixtures, machine), each noting what it is set to.
 fn setup_nodes(app: &mut App, ui: &mut Ui) {
     let Some(c) = cam(app) else { return };
     let stock = if !c.follows.is_empty() {
@@ -861,17 +1034,22 @@ fn setup_nodes(app: &mut App, ui: &mut Ui) {
     let held = if held.is_empty() { "none".to_string() } else { held.join(", ") };
     let post = cam::POSTS.iter().find(|p| p.0 == c.post).map(|p| p.1).unwrap_or("GRBL");
     let machine = if c.machine.name.is_empty() { format!("custom · {post}") } else { format!("{} · {post}", c.machine.name) };
+    let summary = if c.machine.name.is_empty() { post.to_string() } else { format!("{} · {post}", c.machine.name) };
     let rows = [
         (Page::Stock, "cube", "Stock", stock),
         (Page::WorkZero, "origin", "Work zero", c.origin.label().to_string()),
         (Page::Fixtures, "fix", "Fixtures", held),
         (Page::Machine, "cam", "Machine", machine),
     ];
-    let picked = app.cam.sel_op.is_none() && app.cam.sel_tool.is_none();
+    let (open, _) = branch(app, ui, "nodes", true, "Setup", None, &summary, 0.0);
+    if !open {
+        return;
+    }
+    let picked = app.cam.props_open && app.cam.sel_op.is_none() && app.cam.sel_tool.is_none();
     for (page, icon, name, note) in rows {
         let sel = picked && app.cam.page == page;
-        let (r, _, _) = tree_row(ui, 1, None, icon, name, &note, sel, false, 0.0, false);
-        if r.on_hover_text(note).clicked() {
+        let out = crate::tree_ui::Row::new(icon, name).depth(1).meta(&note).selected(sel).show(ui);
+        if out.resp.on_hover_text(note).clicked() {
             pick_page(app, page);
         }
     }
@@ -974,7 +1152,7 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
         }
         if page == Page::WorkZero {
             row(ui, "Work zero", |ui| {
-                egui::ComboBox::from_id_salt("cam-origin").width(150.0).selected_text(c.origin.label()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("cam-origin").width(fw(ui, 150.0)).selected_text(c.origin.label()).show_ui(ui, |ui| {
                     for o in Origin::ALL {
                         ui.selectable_value(&mut c.origin, o, o.label());
                     }
@@ -985,7 +1163,7 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
             if !jaw_tab {
                 row(ui, "Starts from", |ui| {
                     let label = if c.follows.is_empty() { "fresh stock".to_string() } else { format!("what {} leaves", c.follows) };
-                    egui::ComboBox::from_id_salt("cam-follows").width(150.0).selected_text(label).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("cam-follows").width(fw(ui, 150.0)).selected_text(label).show_ui(ui, |ui| {
                         ui.selectable_value(&mut c.follows, String::new(), "fresh stock");
                         for n in &others {
                             ui.selectable_value(&mut c.follows, n.clone(), format!("what {n} leaves"))
@@ -1075,7 +1253,7 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
             let mut gone = None;
             for (k, f) in c.fixtures.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(140.0));
+                    ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(fw(ui, 140.0)));
                     if ui.small_button("✕").on_hover_text("Remove this fixture").clicked() {
                         gone = Some(k);
                     }
@@ -1095,7 +1273,7 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
                 c.fixtures.remove(k);
             }
             let mut add = None;
-            egui::ComboBox::from_id_salt("cam-fixture-add").selected_text("Add a fixture").width(150.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("cam-fixture-add").selected_text("Add a fixture").width(fw(ui, 150.0)).show_ui(ui, |ui| {
                 for (n, size) in cam::FIXTURES {
                     if ui.selectable_label(false, n).clicked() {
                         add = Some((n, size));
@@ -1152,8 +1330,9 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
                             // the text as typed while editing (a lone "-" doesn't parse yet)
                             let id = egui::Id::new("cam-jaw-holes");
                             let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| m.holes.iter().map(|x| cam::fmt_mm(*x)).collect::<Vec<_>>().join(", "));
-                            let r =
-                                ui.add(egui::TextEdit::singleline(&mut text).desired_width(140.0)).on_hover_text("Hole centres along the jaw from its middle, mm, comma separated");
+                            let r = ui
+                                .add(egui::TextEdit::singleline(&mut text).desired_width(fw(ui, 140.0)))
+                                .on_hover_text("Hole centres along the jaw from its middle, mm, comma separated");
                             if r.changed() {
                                 m.holes = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
                             }
@@ -1243,7 +1422,7 @@ fn setup_ui(app: &mut App, ui: &mut Ui, page: Page) {
         if page == Page::Machine {
             row(ui, "Machine", |ui| {
                 let label = if c.machine.name.is_empty() { "custom".to_string() } else { c.machine.name.clone() };
-                egui::ComboBox::from_id_salt("cam-machine").width(150.0).selected_text(label).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("cam-machine").width(fw(ui, 150.0)).selected_text(label).show_ui(ui, |ui| {
                     for m in cam::MACHINES {
                         if ui.selectable_label(c.machine.name == m.0, m.0).clicked() {
                             cam::set_machine(c, m.0);
@@ -1493,14 +1672,11 @@ pub(crate) fn kind_icon(k: OpKind) -> &'static str {
 
 fn tools_ui(app: &mut App, ui: &mut Ui) {
     let Some(c) = cam(app) else { return };
-    let tools: Vec<(u64, u32, String, ToolKind)> = c.tools.iter().map(|t| (t.id, t.number, t.name.clone(), t.kind)).collect();
-    let open = !app.cam.folded.contains("tools");
-    let (r, _, slot) = tree_row(ui, 1, Some(open), "camTools", "Tools", &tools.len().to_string(), false, false, 44.0, true);
-    if r.clicked() {
-        fold(app, "tools");
-    }
+    let tools: Vec<(u64, u32, String, f64, usize)> =
+        c.tools.iter().map(|t| (t.id, t.number, t.name.clone(), t.diameter, c.ops.iter().filter(|o| o.tool == t.id && !o.suppressed).count())).collect();
+    let (open, slot) = branch(app, ui, "tools", true, "Tools", Some(tools.len()), "", 46.0);
     if let Some(slot) = slot {
-        in_slot(ui, slot, |ui| {
+        crate::tree_ui::in_slot(ui, slot, |ui| {
             ui.menu_image_button(icons::image("plus", 13.0).tint(theme::muted()), |ui| {
                 for k in ToolKind::ALL {
                     if ui.button(k.label()).clicked() {
@@ -1526,17 +1702,34 @@ fn tools_ui(app: &mut App, ui: &mut Ui) {
         return;
     }
     if tools.is_empty() {
-        hint(ui, "No tools yet: open the tool library, or add an operation and a suitable tool comes with it.");
+        crate::tree_ui::hint(ui, 1, "No tools yet: open the tool library, or add an operation and a suitable tool comes with it.");
     }
     let mut delete = None;
-    for (id, n, name, _) in &tools {
+    for (id, n, name, dia, uses) in &tools {
         let sel = app.cam.sel_tool == Some(*id);
-        let (r, _, slot) = tree_row(ui, 2, None, "camTools", &format!("T{n}  {name}"), "", sel, false, 20.0, false);
-        if r.clicked() {
-            app.cam.sel_tool = if sel { None } else { Some(*id) };
+        let label = format!("T{n}  {name}");
+        let meta = format!("Ø{} · {uses} op{}", cam::fmt_mm(*dia), if *uses == 1 { "" } else { "s" });
+        let out = crate::tree_ui::Row::new("camTools", &label).depth(1).meta(&meta).selected(sel).slot(22.0, false).show(ui);
+        let r = out.resp.on_hover_text(&label);
+        let mut slot_hit = false;
+        if let Some(slot) = out.slot {
+            if crate::tree_ui::in_slot(ui, slot, |ui| small_icon(ui, "delete", "Delete tool", true)) {
+                delete = Some(*id);
+                slot_hit = true;
+            }
+        }
+        if r.clicked() && !slot_hit {
+            app.cam.sel_tool = Some(*id);
             app.cam.sel_op = None;
+            app.cam.props_open = true;
         }
         r.context_menu(|ui| {
+            if ui.button("Settings").clicked() {
+                app.cam.sel_tool = Some(*id);
+                app.cam.sel_op = None;
+                app.cam.props_open = true;
+                ui.close();
+            }
             if ui.button("Save to my library").clicked() {
                 if let Some(t) = cam(app).and_then(|c| c.tool(*id)).cloned() {
                     let mut lib = cam::load_library();
@@ -1552,11 +1745,6 @@ fn tools_ui(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
         });
-        if let Some(slot) = slot {
-            if in_slot(ui, slot, |ui| small_icon(ui, "delete", "Delete tool", true)) {
-                delete = Some(*id);
-            }
-        }
     }
     if let Some(id) = delete {
         edit(app, |c| c.tools.retain(|t| t.id != id));
@@ -1564,13 +1752,6 @@ fn tools_ui(app: &mut App, ui: &mut Ui) {
             app.cam.sel_tool = None;
         }
     }
-}
-
-/// A muted note in the tree, under a branch.
-fn hint(ui: &mut Ui, text: &str) {
-    egui::Frame::new().inner_margin(Margin { left: 40, right: 6, top: 2, bottom: 4 }).show(ui, |ui| {
-        ui.label(RichText::new(text).color(theme::muted()).size(12.0));
-    });
 }
 
 fn fmt_time(s: f64) -> String {
@@ -1582,47 +1763,114 @@ fn ops_ui(app: &mut App, ui: &mut Ui) {
     let Some(c) = cam(app) else { return };
     let ops: Vec<(u64, OpKind, String, bool, String)> =
         c.ops.iter().map(|o| (o.id, o.kind, o.name.clone(), o.suppressed, c.tool(o.tool).map(|t| format!("T{}", t.number)).unwrap_or("no tool".into()))).collect();
-    let open = !app.cam.folded.contains("ops");
-    let total = cam(app).map(|c| cam_paths::cycle_time(c, &app.cam.paths)).unwrap_or_default();
-    let note = if app.cam.computing {
+    let total = cam_paths::cycle_time(c, &app.cam.paths);
+    let summary = if app.cam.computing {
         "updating…".to_string()
     } else if app.cam.paths.is_empty() {
-        ops.len().to_string()
+        String::new()
     } else {
         fmt_time(total)
     };
-    let (r, _, slot) = tree_row(ui, 1, Some(open), "features", "Operations", &note, false, false, 24.0, false);
-    if r.on_hover_text(if app.cam.paths.is_empty() { String::new() } else { format!("Cycle time {}", fmt_time(total)) }).clicked() {
-        fold(app, "ops");
-    }
+    let (open, slot) = branch(app, ui, "ops", false, "Operations", Some(ops.len()), &summary, 46.0);
     if let Some(slot) = slot {
-        in_slot(ui, slot, |ui| templates_ui(app, ui));
+        crate::tree_ui::in_slot(ui, slot, |ui| {
+            templates_ui(app, ui);
+            ui.menu_image_button(icons::image("plus", 13.0).tint(theme::muted()), |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for k in OpKind::ALL {
+                        if ui.add(egui::Button::image_and_text(icons::image(kind_icon(k), 14.0).tint(theme::icon()), k.label())).clicked() {
+                            add_op(app, k);
+                            ui.close();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_hover_text("Add an operation");
+        });
     }
     if !open {
         return;
     }
     if ops.is_empty() {
-        hint(ui, "Add operations from the toolbar: face, clear, pocket, contour, chamfer, drill, bore, thread, tap.");
+        crate::tree_ui::hint(ui, 1, "Add operations from the toolbar or +: face, clear, pocket, contour, chamfer, drill, bore, thread, tap.");
     }
     let mut action: Option<(&str, u64)> = None;
     let n = ops.len();
+    let mut rects: Vec<(u64, egui::Rect)> = vec![];
     for (i, (id, kind, name, sup, tool)) in ops.iter().enumerate() {
         let tp = app.cam.paths.iter().find(|p| p.op == *id);
         let sel = app.cam.sel_op == Some(*id);
-        let warn = tp.map(|t| t.warnings.join("\n")).filter(|w| !w.is_empty());
-        let note = tp.map(|t| fmt_time(t.time)).unwrap_or_default();
-        let note = if warn.is_some() { format!("⚠ {note}") } else { note };
-        let (r, _, slot) = tree_row(ui, 2, None, kind_icon(*kind), &format!("{name} · {tool}"), &note, sel, *sup, 40.0, false);
-        let r = match &warn {
-            Some(w) => r.on_hover_text(w),
-            None => r,
+        let (notes, warns): (Vec<&String>, Vec<&String>) = tp.map(|t| t.warnings.iter().partition(|w| is_note(w))).unwrap_or_default();
+        use crate::tree_ui::Status;
+        let status = if *sup {
+            Status::Off
+        } else if tp.is_none() && app.cam.computing {
+            Status::Busy
+        } else if tp.is_none() && !app.cam.paths.is_empty() {
+            Status::Error
+        } else if !warns.is_empty() {
+            Status::Warn
+        } else if tp.is_some() {
+            Status::Ok
+        } else {
+            Status::Off
         };
-        if r.clicked() {
-            app.cam.sel_op = if sel { None } else { Some(*id) };
+        let time = tp.map(|t| fmt_time(t.time)).unwrap_or_else(|| if app.cam.computing && !sup { "…".into() } else { String::new() });
+        let meta = if time.is_empty() { tool.clone() } else { format!("{tool} · {time}") };
+        let mut row = crate::tree_ui::Row::new(kind_icon(*kind), name).depth(1).meta(&meta).status(Some(status)).selected(sel).struck(*sup).slot(42.0, false).draggable(true);
+        if !notes.is_empty() && warns.is_empty() {
+            row = row.lead("note", theme::muted());
+        }
+        let out = row.show(ui);
+        rects.push((*id, out.resp.rect));
+        let mut tip = name.clone();
+        if status == Status::Error {
+            tip.push_str("\nNo toolpath: check its tool and its picks");
+        }
+        for w in warns.iter().chain(&notes) {
+            tip.push_str(&format!("\n• {w}"));
+        }
+        let r = out.resp.on_hover_text(tip);
+        let mut slot_hit = false;
+        if let Some(slot) = out.slot {
+            crate::tree_ui::in_slot(ui, slot, |ui| {
+                if small_icon(ui, "copy", "Duplicate", true) {
+                    action = Some(("duplicate", *id));
+                    slot_hit = true;
+                }
+                if small_icon(ui, if *sup { "play" } else { "pause" }, if *sup { "Unsuppress" } else { "Suppress" }, true) {
+                    action = Some(("suppress", *id));
+                    slot_hit = true;
+                }
+            });
+        }
+        if r.drag_started() {
+            app.cam.drag_op = Some(*id);
+        }
+        if r.clicked() && !slot_hit {
+            app.cam.sel_op = Some(*id);
             app.cam.sel_tool = None;
+            app.cam.props_open = true;
             app.cam.scene_dirty = true;
         }
         r.context_menu(|ui| {
+            if ui.button("Settings").clicked() {
+                app.cam.sel_op = Some(*id);
+                app.cam.sel_tool = None;
+                app.cam.props_open = true;
+                app.cam.scene_dirty = true;
+                ui.close();
+            }
+            if ui.add_enabled(i > 0, egui::Button::new("Move up")).on_hover_text("Alt+↑ (or drag it)").clicked() {
+                action = Some(("up", *id));
+                ui.close();
+            }
+            if ui.add_enabled(i + 1 < n, egui::Button::new("Move down")).on_hover_text("Alt+↓ (or drag it)").clicked() {
+                action = Some(("down", *id));
+                ui.close();
+            }
+            ui.separator();
             if ui.button(if *sup { "Unsuppress" } else { "Suppress" }).clicked() {
                 action = Some(("suppress", *id));
                 ui.close();
@@ -1631,42 +1879,83 @@ fn ops_ui(app: &mut App, ui: &mut Ui) {
                 action = Some(("duplicate", *id));
                 ui.close();
             }
-            if ui.button(RichText::new("Delete").color(theme::error_soft())).clicked() {
+            if ui.button(RichText::new("Delete").color(theme::error_soft())).on_hover_text("Del").clicked() {
                 action = Some(("delete", *id));
                 ui.close();
             }
         });
-        if let Some(slot) = slot {
-            in_slot(ui, slot, |ui| {
-                if small_icon(ui, "down", "Move down", i + 1 < n) {
-                    action = Some(("down", *id));
-                }
-                if small_icon(ui, "up", "Move up", i > 0) {
-                    action = Some(("up", *id));
-                }
+        // the picked operation's problems, under it
+        if sel && !warns.is_empty() {
+            let text = if warns.len() > 1 { format!("{} (+{} more)", warns[0], warns.len() - 1) } else { warns[0].clone() };
+            let left = (4.0 + crate::tree_ui::INDENT + 37.0) as i8;
+            let resp = egui::Frame::new().inner_margin(Margin { left, right: 6, top: 2, bottom: 5 }).show(ui, |ui| {
+                let r = ui.add(egui::Label::new(RichText::new(text).size(theme::look().small + 0.5).color(theme::text())).wrap());
+                let bar = egui::Rect::from_min_max(egui::pos2(r.rect.left() - 8.0, r.rect.top()), egui::pos2(r.rect.left() - 6.0, r.rect.bottom()));
+                ui.painter().rect_filled(bar, 1, theme::warn());
             });
+            if warns.len() > 1 {
+                resp.response.on_hover_text(warns.iter().map(|w| format!("• {w}")).collect::<Vec<_>>().join("\n"));
+            }
+        }
+    }
+    // dragging an operation: a line where it would go, moved there on release
+    if let Some(drag) = app.cam.drag_op {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let released = ui.input(|i| i.pointer.any_released());
+        if let (Some(p), Some(from)) = (pointer, rects.iter().position(|r| r.0 == drag)) {
+            // the gap the pointer is nearest: before row k
+            let mut to = rects.len();
+            for (k, (_, r)) in rects.iter().enumerate() {
+                if p.y < r.center().y {
+                    to = k;
+                    break;
+                }
+            }
+            if to != from && to != from + 1 {
+                let y = if to < rects.len() { rects[to].1.top() } else { rects.last().map(|r| r.1.bottom()).unwrap_or(p.y) };
+                let x = rects[0].1.x_range();
+                ui.painter().hline(egui::Rangef::new(x.min + 20.0, x.max), y, Stroke::new(2.0, theme::accent()));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if released {
+                    let dest = if to > from { to - 1 } else { to };
+                    edit(app, |c| {
+                        if let Some(i) = c.ops.iter().position(|o| o.id == drag) {
+                            let o = c.ops.remove(i);
+                            c.ops.insert(dest.min(c.ops.len()), o);
+                        }
+                    });
+                }
+            }
+        }
+        if released || pointer.is_none() {
+            app.cam.drag_op = None;
         }
     }
     if let Some((a, id)) = action {
-        edit(app, |c| {
-            let Some(i) = c.ops.iter().position(|o| o.id == id) else { return };
-            match a {
-                "suppress" => c.ops[i].suppressed = !c.ops[i].suppressed,
-                "delete" => {
-                    c.ops.remove(i);
-                }
-                "duplicate" => {
-                    let mut o = c.ops[i].clone();
-                    o.id = c.new_id();
-                    o.name = format!("{} copy", o.name);
-                    c.ops.insert(i + 1, o);
-                }
-                "up" if i > 0 => c.ops.swap(i, i - 1),
-                "down" if i + 1 < c.ops.len() => c.ops.swap(i, i + 1),
-                _ => {}
-            }
-        });
+        apply_op_action(app, a, id);
     }
+}
+
+/// Suppress, delete, duplicate or move an operation (undoable).
+fn apply_op_action(app: &mut App, a: &str, id: u64) {
+    edit(app, |c| {
+        let Some(i) = c.ops.iter().position(|o| o.id == id) else { return };
+        match a {
+            "suppress" => c.ops[i].suppressed = !c.ops[i].suppressed,
+            "delete" => {
+                c.ops.remove(i);
+            }
+            "duplicate" => {
+                let mut o = c.ops[i].clone();
+                o.id = c.new_id();
+                o.name = format!("{} copy", o.name);
+                c.ops.insert(i + 1, o);
+            }
+            "up" if i > 0 => c.ops.swap(i, i - 1),
+            "down" if i + 1 < c.ops.len() => c.ops.swap(i, i + 1),
+            _ => {}
+        }
+    });
 }
 
 /// Save the setup's operations as a template, or add a saved template's operations.
@@ -1682,7 +1971,7 @@ fn templates_ui(app: &mut App, ui: &mut Ui) {
         ui.set_min_width(240.0);
         ui.label(RichText::new("SAVE THESE OPERATIONS").color(theme::muted()).size(11.0).strong());
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.cam.tpl_name).hint_text("Template name").desired_width(150.0));
+            ui.add(egui::TextEdit::singleline(&mut app.cam.tpl_name).hint_text("Template name").desired_width(fw(ui, 150.0)));
             if ui
                 .add_enabled(has_ops && !app.cam.tpl_name.trim().is_empty(), egui::Button::new("Save"))
                 .on_hover_text("The operations that aren't suppressed and their tools; heights and picked holes, points, edges and sketches are left out")
@@ -1736,7 +2025,7 @@ fn templates_ui(app: &mut App, ui: &mut Ui) {
 
 fn tool_combo(ui: &mut Ui, c: &Cam, kind: OpKind, tool: &mut u64) {
     let cur = c.tool(*tool).map(|t| format!("T{} {}", t.number, t.name)).unwrap_or("choose a tool".into());
-    egui::ComboBox::from_id_salt("cam-op-tool").width((ui.available_width() - 24.0).clamp(80.0, 170.0)).selected_text(cur).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt("cam-op-tool").width(fw(ui, 170.0)).selected_text(cur).show_ui(ui, |ui| {
         for t in c.tools.iter().filter(|t| kind.accepts(t.kind)) {
             ui.selectable_value(tool, t.id, format!("T{} {}", t.number, t.name));
         }
@@ -1785,11 +2074,11 @@ fn op_params(app: &mut App, ui: &mut Ui, id: u64) {
     ui.label(RichText::new(o.kind.description()).color(theme::muted()).size(12.0));
     ui.add_space(4.0);
     row(ui, "Name", |ui| {
-        ui.text_edit_singleline(&mut o.name);
+        ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(fw(ui, 400.0)));
     });
     row(ui, "Tool", |ui| tool_combo(ui, &snapshot, o.kind, &mut o.tool));
     row(ui, "Pause before", |ui| {
-        ui.add(egui::TextEdit::singleline(&mut o.pause).hint_text("no stop").desired_width(220.0)).on_hover_text(
+        ui.add(egui::TextEdit::singleline(&mut o.pause).hint_text("no stop").desired_width(fw(ui, 220.0))).on_hover_text(
             "Stop before this operation with this message for the operator (spindle and coolant off, M0), e.g. to blow chips out before a finish or before probing bores",
         );
     });
@@ -2262,7 +2551,7 @@ fn tool_params(app: &mut App, ui: &mut Ui, id: u64) {
     ui.label(RichText::new(t.describe()).color(theme::muted()).size(12.0));
     tool_preview(ui, t);
     row(ui, "Name", |ui| {
-        ui.text_edit_singleline(&mut t.name);
+        ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(fw(ui, 400.0)));
     });
     row(ui, "Number", |ui| {
         ui.add(egui::DragValue::new(&mut t.number).range(1..=999).prefix("T"));
@@ -2334,7 +2623,7 @@ fn tool_params(app: &mut App, ui: &mut Ui, id: u64) {
     num(ui, "Shank Ø", &mut t.shank_diameter, " mm", 0.1..=100.0, 0.05);
     row(ui, "Holder", |ui| {
         let label = if t.holder.len() >= 2 { if t.holder_name.is_empty() { "custom".to_string() } else { t.holder_name.clone() } } else { "plain cylinder".to_string() };
-        egui::ComboBox::from_id_salt("cam-holder").width(170.0).selected_text(label).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("cam-holder").width(fw(ui, 170.0)).selected_text(label).show_ui(ui, |ui| {
             if ui.selectable_label(t.holder.is_empty(), "plain cylinder").clicked() {
                 t.holder.clear();
                 t.holder_name.clear();
@@ -2427,7 +2716,7 @@ fn library_window(app: &mut App, ctx: &egui::Context) {
         .collapsible(false)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.cam.lib_search).hint_text("Search, e.g. 6 flat or M5").desired_width(170.0));
+                ui.add(egui::TextEdit::singleline(&mut app.cam.lib_search).hint_text("Search, e.g. 6 flat or M5").desired_width(fw(ui, 170.0)));
                 egui::ComboBox::from_id_salt("lib-kind").selected_text(app.cam.lib_kind.map(|k| k.label()).unwrap_or("All types")).show_ui(ui, |ui| {
                     ui.selectable_value(&mut app.cam.lib_kind, None, "All types");
                     for k in ToolKind::ALL {

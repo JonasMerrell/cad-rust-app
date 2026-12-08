@@ -100,6 +100,44 @@ pub struct AsmUi {
     pick_cache: Option<(Vec2, (Vec3, Vec3, Vec3, f32, Vec2), u64, Option<Hit>)>,
     /// Realistic lighting and dark theme as last drawn (their colours are in the scene).
     look: Option<(bool, bool)>,
+    /// The side panel's page (the rail beside it picks it).
+    pub page: AsmPage,
+    /// Filter over the Structure page's instances and mates.
+    pub filter: String,
+    /// Sub-assembly instances unfolded in the tree: (assembly index, instance id).
+    pub open_subs: std::collections::HashSet<(usize, u64)>,
+    /// Folded sections of the side panel.
+    pub folded: std::collections::HashSet<&'static str>,
+}
+
+/// The pages of the Assembly side panel, picked on the rail like the Part Studio's.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum AsmPage {
+    /// Instances, mates, relations.
+    #[default]
+    Structure,
+    /// Motions, animations, exploded view.
+    Motion,
+    /// Bill of materials.
+    Bom,
+}
+
+impl AsmPage {
+    pub const ALL: [AsmPage; 3] = [AsmPage::Structure, AsmPage::Motion, AsmPage::Bom];
+    pub fn icon(self) -> &'static str {
+        match self {
+            AsmPage::Structure => "features",
+            AsmPage::Motion => "play",
+            AsmPage::Bom => "properties",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AsmPage::Structure => "Structure",
+            AsmPage::Motion => "Motion",
+            AsmPage::Bom => "Bill of materials",
+        }
+    }
 }
 
 /// Fingerprint of a part mesh: where its data lives plus its sizes and exact mass properties.
@@ -1121,41 +1159,316 @@ pub fn fit(app: &mut App) {
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
     motion_tick(app, &ui.ctx().clone());
     crate::asm_anim_ui::tick(app, &ui.ctx().clone());
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if app.asm.insert_open {
-            section(ui, "Insert", |ui| insert_panel(app, ui));
-        }
-        section(ui, "Instances", |ui| instances(app, ui));
-        section(ui, "Mates", |ui| mates(app, ui));
-        if app.asm.checking || app.asm.clashes.is_some() {
-            section(ui, "Interference", |ui| clashes_ui(app, ui));
-        }
-        if app.asm.relation.is_some() || asm(app).map(|a| !a.relations.is_empty()).unwrap_or(false) {
-            section(ui, "Relations", |ui| relations(app, ui));
-        }
-        if let Some(ai) = asm_index(app).filter(|ai| motion_data(app, *ai).is_some()) {
-            section(ui, "Motion", |ui| motion_ui(app, ui, ai));
-        }
-        if let Some(ai) = asm_index(app).filter(|ai| app.ws.assemblies.get(*ai).map(|a| !a.motions.is_empty() || !crate::asm_anim::movable_mates(a).is_empty()).unwrap_or(false)) {
-            section(ui, "Animation", |ui| crate::asm_anim_ui::section_ui(app, ui, ai));
-        }
-        if app.asm.explode > 0.0 {
-            section(ui, "Exploded view", |ui| explode_ui(app, ui));
-        }
-        section(ui, "Bill of materials", |ui| bom_ui(app, ui));
+    if app.phone {
+        // no rail on a phone: the pages as tabs
+        ui.horizontal(|ui| {
+            for pg in AsmPage::ALL {
+                let on = app.asm.page == pg;
+                let fg = if on { theme::active_text() } else { theme::text() };
+                let mut b =
+                    egui::Button::image_and_text(icons::image(pg.icon(), 16.0).tint(fg), RichText::new(if pg == AsmPage::Bom { "BOM" } else { pg.label() }).size(12.5).color(fg))
+                        .min_size(egui::vec2(0.0, 32.0));
+                if on {
+                    b = b.fill(theme::active_fill());
+                }
+                if ui.add(b).clicked() {
+                    app.asm.page = pg;
+                }
+            }
+        });
+        ui.separator();
+    }
+    egui::ScrollArea::vertical().id_salt(("asm-page", app.asm.page as u8)).auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 1.0;
+            match app.asm.page {
+                AsmPage::Structure => structure_page(app, ui),
+                AsmPage::Motion => motion_page(app, ui),
+                AsmPage::Bom => bom_ui(app, ui),
+            }
+        });
     });
 }
 
-pub(crate) fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(title.to_uppercase()).color(theme::muted()).size(11.0).strong());
-        ui.add_space(4.0);
-        add(ui);
+/// The icon rail beside the Assembly side panel: its pages; the open page's icon again closes the panel.
+pub fn rail(app: &mut App, ui: &mut Ui) {
+    ui.add_space(6.0);
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for pg in AsmPage::ALL {
+            let on = app.sidebar_open && app.asm.page == pg;
+            let fg = if on { theme::active_text() } else { theme::text() };
+            let mut b = egui::Button::image(icons::image(pg.icon(), 18.0).tint(fg)).min_size(egui::vec2(30.0, 30.0));
+            if on {
+                b = b.fill(theme::active_fill());
+            }
+            if ui.add(b).on_hover_text(pg.label()).clicked() {
+                if on {
+                    app.sidebar_open = false;
+                } else {
+                    app.asm.page = pg;
+                    app.sidebar_open = true;
+                }
+            }
+        }
     });
-    let r = ui.max_rect();
-    let y = ui.cursor().top();
-    ui.painter().hline(r.x_range(), y, Stroke::new(1.0, theme::border()));
+}
+
+/// A foldable section of the side panel: header (title, count, summary, buttons) and, when open, its body.
+/// `buttons` draws into the header's button slot, right to left.
+fn fold_section(
+    app: &mut App,
+    ui: &mut Ui,
+    key: &'static str,
+    title: &str,
+    count: Option<usize>,
+    summary: &str,
+    summary_col: Option<Color32>,
+    bw: f32,
+    buttons: impl FnOnce(&mut App, &mut Ui),
+    body: impl FnOnce(&mut App, &mut Ui),
+) {
+    let open = !app.asm.folded.contains(key);
+    ui.add_space(4.0);
+    let (r, slot) = crate::tree_ui::header(ui, title, count, summary, summary_col, Some(open), bw);
+    if let Some(slot) = slot {
+        crate::tree_ui::in_slot(ui, slot, |ui| buttons(app, ui));
+    }
+    if r.clicked() {
+        if open {
+            app.asm.folded.insert(key);
+        } else {
+            app.asm.folded.remove(key);
+        }
+    }
+    if open {
+        body(app, ui);
+    }
+}
+
+/// Instances, mates and relations (and an interference check's result).
+fn structure_page(app: &mut App, ui: &mut Ui) {
+    if app.asm.insert_open {
+        fold_section(
+            app,
+            ui,
+            "insert",
+            "Insert",
+            None,
+            "click a part to add it",
+            None,
+            24.0,
+            |app, ui| {
+                if crate::tree_ui::icon_button(ui, "close", "Close", true).clicked() {
+                    app.asm.insert_open = false;
+                }
+            },
+            |app, ui| {
+                egui::Frame::new().inner_margin(Margin { left: 6, right: 2, top: 2, bottom: 6 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    insert_panel(app, ui)
+                });
+            },
+        );
+    }
+    let mut f = std::mem::take(&mut app.asm.filter);
+    crate::tree_ui::filter_box(ui, &mut f, "Filter instances and mates");
+    app.asm.filter = f;
+    let Some(a) = asm(app) else { return };
+    let n = a.instances.len();
+    let fixed = a.instances.iter().filter(|x| x.fixed).count();
+    let summary = if fixed > 0 { format!("{fixed} fixed") } else { String::new() };
+    fold_section(
+        app,
+        ui,
+        "instances",
+        "Instances",
+        Some(n),
+        &summary,
+        None,
+        46.0,
+        |app, ui| {
+            let regroup = selection_is_group(app);
+            let (icon, tip) = if regroup.is_some() { ("ungroup", "Ungroup (Ctrl+Shift+G)") } else { ("group", "Group the selected instances (Ctrl+G)") };
+            if crate::tree_ui::icon_button(ui, icon, tip, regroup.is_some() || app.asm.sel.len() > 1).clicked() {
+                toggle_group(app);
+            }
+            if crate::tree_ui::icon_button(ui, "import", "Insert parts from Part Studios", true).clicked() {
+                app.asm.insert_open = !app.asm.insert_open;
+            }
+        },
+        instances,
+    );
+    let Some(a) = asm(app) else { return };
+    let n = a.mates.len();
+    let failing = a.mates.iter().filter(|m| app.asm.failed.contains(&m.id)).count();
+    let off = a.mates.iter().filter(|m| m.suppressed).count();
+    let mut parts = vec![];
+    if failing > 0 {
+        parts.push(format!("{failing} failing"));
+    }
+    if off > 0 {
+        parts.push(format!("{off} suppressed"));
+    }
+    let col = (failing > 0).then(theme::error_soft);
+    fold_section(
+        app,
+        ui,
+        "mates",
+        "Mates",
+        Some(n),
+        &parts.join(" · "),
+        col,
+        24.0,
+        |app, ui| {
+            ui.menu_image_button(icons::image("plus", 13.0).tint(theme::muted()), |ui| {
+                for k in MateKind::ALL {
+                    if ui.add(egui::Button::image_and_text(icons::image(k.icon(), 14.0).tint(theme::icon()), k.label())).clicked() {
+                        start_mate(app, k);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("New mate");
+        },
+        mates,
+    );
+    if app.asm.relation.is_some() || asm(app).map(|a| !a.relations.is_empty()).unwrap_or(false) {
+        let n = asm(app).map(|a| a.relations.len()).unwrap_or(0);
+        fold_section(
+            app,
+            ui,
+            "relations",
+            "Relations",
+            Some(n),
+            "",
+            None,
+            24.0,
+            |app, ui| {
+                ui.menu_image_button(icons::image("plus", 13.0).tint(theme::muted()), |ui| {
+                    for k in RelationKind::ALL {
+                        if ui.button(k.label()).clicked() {
+                            app.asm.relation = Some((k, None, None, if k == RelationKind::Screw { 2.0 } else { 1.0 }, false, None, false));
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("New relation");
+            },
+            relations,
+        );
+    }
+    if app.asm.checking || app.asm.clashes.is_some() {
+        let n = app.asm.clashes.as_ref().map(|c| c.len());
+        fold_section(
+            app,
+            ui,
+            "clashes",
+            "Interference",
+            n,
+            "",
+            None,
+            24.0,
+            |app, ui| {
+                if crate::tree_ui::icon_button(ui, "clash", "Check again", !app.asm.checking).clicked() {
+                    check_interference(app);
+                }
+            },
+            clashes_ui,
+        );
+    }
+}
+
+/// Motions and animations, the PCB simulation's motion, the exploded view.
+fn motion_page(app: &mut App, ui: &mut Ui) {
+    let Some(ai) = asm_index(app) else { return };
+    if motion_data(app, ai).is_some() {
+        fold_section(
+            app,
+            ui,
+            "pcb-motion",
+            "Circuit motion",
+            None,
+            "",
+            None,
+            0.0,
+            |_, _| {},
+            |app, ui| {
+                egui::Frame::new().inner_margin(Margin { left: 8, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    motion_ui(app, ui, ai)
+                });
+            },
+        );
+    }
+    let (motions, movable) = app.ws.assemblies.get(ai).map(|a| (a.motions.len(), !crate::asm_anim::movable_mates(a).is_empty())).unwrap_or((0, false));
+    fold_section(
+        app,
+        ui,
+        "anim",
+        "Motions",
+        Some(motions),
+        "",
+        None,
+        0.0,
+        |_, _| {},
+        |app, ui| {
+            if motions == 0 && !movable {
+                crate::tree_ui::hint(ui, 0, "Motions move slider, revolute and cylindrical mates. Add one of those mates first.");
+                return;
+            }
+            egui::Frame::new().inner_margin(Margin { left: 8, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                crate::asm_anim_ui::section_ui(app, ui, ai)
+            });
+        },
+    );
+    let steps = app.ws.assemblies.get(ai).map(|a| a.explode_steps.len()).unwrap_or(0);
+    let summary = if app.asm.explode > 0.0 { "shown" } else { "" };
+    fold_section(
+        app,
+        ui,
+        "explode",
+        "Exploded view",
+        Some(steps),
+        summary,
+        None,
+        24.0,
+        |app, ui| {
+            let on = app.asm.explode > 0.0;
+            if crate::tree_ui::toggle_icon(ui, "transform", on, if on { "Put the parts back" } else { "Show the exploded view" }).clicked() {
+                let stepped = asm(app).map(|a| !a.explode_steps.is_empty()).unwrap_or(false);
+                app.asm.explode = if on {
+                    0.0
+                } else if stepped {
+                    1.0
+                } else {
+                    0.8
+                };
+                app.asm.scene_dirty = true;
+            }
+        },
+        |app, ui| {
+            egui::Frame::new().inner_margin(Margin { left: 8, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if app.asm.explode > 0.0 {
+                    let stepped = asm(app).map(|a| !a.explode_steps.is_empty()).unwrap_or(false);
+                    let range = if stepped { 0.0..=1.0 } else { 0.05..=3.0 };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if stepped { "Steps" } else { "Distance" }).size(12.0).color(theme::muted()));
+                        ui.spacing_mut().slider_width = (ui.available_width() - 12.0).max(40.0);
+                        if ui.add(egui::Slider::new(&mut app.asm.explode, range).show_value(false)).changed() {
+                            app.asm.scene_dirty = true;
+                        }
+                    });
+                }
+                explode_ui(app, ui)
+            });
+        },
+    );
 }
 
 fn insert_panel(app: &mut App, ui: &mut Ui) {
@@ -1251,18 +1564,25 @@ enum InstRow {
 fn instances(app: &mut App, ui: &mut Ui) {
     let Some(a) = asm(app) else { return };
     if a.instances.is_empty() {
-        ui.label(RichText::new("Use Insert to add parts").color(theme::muted()).size(12.0));
+        crate::tree_ui::hint(ui, 0, "Use Insert to add parts from Part Studios, or Library for screws, bearings and motors.");
         return;
     }
+    let ai = asm_index(app).unwrap_or(0);
+    let filter = app.asm.filter.clone();
+    let hit = |x: &Instance| crate::tree_ui::matches(&filter, &[&x.name]);
     // each group shows where its first member is, with its members under it
     let mut rows: Vec<InstRow> = vec![];
     let mut done: Vec<u64> = vec![];
     for x in &a.instances {
         match a.group_of(x.id) {
+            None if !hit(x) => {}
             None => rows.push(InstRow::Inst(x.id, x.name.clone(), x.fixed, x.hidden, !shown(app, x), None)),
             Some(g) if !done.contains(&g.id) => {
                 done.push(g.id);
                 let ms: Vec<&Instance> = a.instances.iter().filter(|m| g.members.contains(&m.id)).collect();
+                if !crate::tree_ui::matches(&filter, &[&g.name]) && !ms.iter().any(|m| hit(m)) {
+                    continue;
+                }
                 rows.push(InstRow::Group(g.id, g.name.clone(), ms.len(), g.folded, ms.iter().all(|m| m.hidden), ms.iter().any(|m| shown(app, m))));
                 if !g.folded {
                     for m in ms {
@@ -1288,33 +1608,44 @@ fn instances(app: &mut App, ui: &mut Ui) {
     let mut pick_group: Option<(u64, bool)> = None;
     let mut rename: Option<(u64, String)> = None;
     let mut group_menu = false;
+    let mut unfold: Option<(usize, u64)> = None;
+    let subs: std::collections::HashMap<u64, usize> = a.instances.iter().filter_map(|x| x.sub.map(|k| (x.id, k))).collect();
     let fixed_ids: Vec<u64> = a.instances.iter().filter(|x| x.fixed).map(|x| x.id).collect();
     for row in rows {
         let (id, name, fixed, hidden, out_of_sight, in_group) = match row {
             InstRow::Group(gid, name, n, folded, all_hidden, any_shown) => {
                 let members = asm(app).and_then(|a| a.groups.iter().find(|g| g.id == gid)).map(|g| g.members.clone()).unwrap_or_default();
                 let picked = !members.is_empty() && members.iter().all(|m| app.asm.sel.contains(m));
-                let w = (ui.available_width() - 22.0).max(40.0);
-                let r = ui
-                    .scope(|ui| {
-                        ui.set_max_width(w);
-                        let text = format!("     {name}  ·  {n}");
-                        ui.add(egui::Button::selectable(picked, RichText::new(text).size(12.5).strong().color(if any_shown { theme::text() } else { theme::muted() })).truncate().min_size(egui::vec2(w, 20.0)))
-                    })
-                    .inner
-                    .on_hover_text("A group moves as one rigid body. Click selects its instances; the arrow folds it");
-                let arrow = r.rect.left() + 22.0;
-                let chevron = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 12.0, r.rect.center().y), egui::vec2(14.0, 14.0));
-                icons::image(if folded { "chevronRight" } else { "chevronDown" }, 14.0).tint(theme::muted()).paint_at(ui, chevron);
-                if crate::app::eye_toggle(ui, &r, r.rect.right() + 11.0, all_hidden, ("asm-group-eye", gid)) {
-                    hide = Some((members.clone(), !all_hidden));
-                } else if r.clicked() {
-                    let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x < arrow);
-                    if on_arrow {
-                        fold = Some(gid);
-                    } else {
-                        pick_group = Some((gid, ui.input(|i| i.modifiers.shift || i.modifiers.command)));
-                    }
+                let all_fixed = members.iter().all(|i| fixed_ids.contains(i));
+                let count = n.to_string();
+                let out = crate::tree_ui::Row::new("group", &name).fold(!folded).meta(&count).selected(picked).dim(!any_shown).slot(40.0, all_hidden || all_fixed).show(ui);
+                let over = ui.rect_contains_pointer(out.resp.rect);
+                let r = out.resp.on_hover_text("A group moves as one rigid body. Click selects its instances; the arrow folds it");
+                let mut slot_hit = false;
+                if let Some(slot) = out.slot {
+                    crate::tree_ui::in_slot(ui, slot, |ui| {
+                        if all_hidden || over {
+                            if crate::tree_ui::toggle_icon(ui, if all_hidden { "eyeOff" } else { "eye" }, all_hidden, if all_hidden { "Show group" } else { "Hide group" })
+                                .clicked()
+                            {
+                                hide = Some((members.clone(), !all_hidden));
+                                slot_hit = true;
+                            }
+                        } else {
+                            ui.add_space(18.0);
+                        }
+                        if all_fixed || over {
+                            if crate::tree_ui::toggle_icon(ui, "pin", all_fixed, if all_fixed { "Unfix group" } else { "Fix group" }).clicked() {
+                                fix = Some((members.clone(), !all_fixed));
+                                slot_hit = true;
+                            }
+                        }
+                    });
+                }
+                if !slot_hit && out.fold_clicked {
+                    fold = Some(gid);
+                } else if !slot_hit && r.clicked() {
+                    pick_group = Some((gid, ui.input(|i| i.modifiers.shift || i.modifiers.command)));
                 }
                 if r.double_clicked() {
                     fold = Some(gid);
@@ -1354,7 +1685,6 @@ fn instances(app: &mut App, ui: &mut Ui) {
                         iso = Some(None);
                         ui.close();
                     }
-                    let all_fixed = members.iter().all(|i| fixed_ids.contains(i));
                     if ui.button(if all_fixed { "Unfix group" } else { "Fix group" }).on_hover_text("A group with a fixed instance stays where it is").clicked() {
                         fix = Some((members.clone(), !all_fixed));
                         ui.close();
@@ -1365,23 +1695,43 @@ fn instances(app: &mut App, ui: &mut Ui) {
             InstRow::Inst(id, name, fixed, hidden, out_of_sight, in_group) => (id, name, fixed, hidden, out_of_sight, in_group),
         };
         let picked = app.asm.sel.contains(&id);
-        let label = if fixed { format!("📌 {name}") } else { name };
-        let text = RichText::new(label).size(12.5).color(if out_of_sight { theme::muted() } else { theme::text() });
-        let add = |ui: &mut Ui| {
-            // room on the right for the eye, so long names don't run under it
-            let w = (ui.available_width() - 22.0).max(40.0);
-            ui.scope(|ui| {
-                ui.set_max_width(w);
-                ui.add(egui::Button::selectable(picked, text).truncate().min_size(egui::vec2(w, 20.0)))
-            })
-            .inner
-        };
-        // a group's instances sit indented under its row
-        let r = if in_group.is_some() { ui.indent(("asm-group-row", id), add).inner } else { add(ui) };
+        let (base, sfx) = split_suffix(&name);
+        let sub = subs.get(&id).copied();
+        let unfolded = sub.is_some() && app.asm.open_subs.contains(&(ai, id));
+        let depth = if in_group.is_some() { 1 } else { 0 };
+        let mut row =
+            crate::tree_ui::Row::new(if sub.is_some() { "assembly" } else { "part" }, base).suffix(sfx).depth(depth).selected(picked).dim(out_of_sight).slot(40.0, fixed || hidden);
+        if sub.is_some() {
+            row = row.fold(unfolded);
+        }
+        let out = row.show(ui);
+        let over = ui.rect_contains_pointer(out.resp.rect);
+        let r = out.resp;
         // the selected instances when this row is one of them, else just this one
         let these = if picked { app.asm.sel.clone() } else { vec![id] };
-        if crate::app::eye_toggle(ui, &r, r.rect.right() + 11.0, hidden, ("asm-eye", id)) {
-            hide = Some((these.clone(), !hidden));
+        let mut slot_hit = false;
+        if let Some(slot) = out.slot {
+            crate::tree_ui::in_slot(ui, slot, |ui| {
+                if hidden || over {
+                    if crate::tree_ui::toggle_icon(ui, if hidden { "eyeOff" } else { "eye" }, hidden, if hidden { "Show (H)" } else { "Hide (H)" }).clicked() {
+                        hide = Some((these.clone(), !hidden));
+                        slot_hit = true;
+                    }
+                } else {
+                    ui.add_space(18.0);
+                }
+                if fixed || over {
+                    let tip = if fixed { "Fixed: stays where it is when mates are solved. Click to free it" } else { "Fix: keep it where it is when mates are solved" };
+                    if crate::tree_ui::toggle_icon(ui, "pin", fixed, tip).clicked() {
+                        fix = Some((these.clone(), !fixed));
+                        slot_hit = true;
+                    }
+                }
+            });
+        }
+        if slot_hit {
+        } else if out.fold_clicked {
+            unfold = Some((ai, id));
         } else if r.clicked() {
             if !ui.input(|i| i.modifiers.shift || i.modifiers.command) {
                 app.asm.sel.clear();
@@ -1446,6 +1796,24 @@ fn instances(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+        if let (true, Some(k)) = (unfolded, sub) {
+            if let Some(o) = sub_rows(app, ui, k, depth + 1, id) {
+                match o {
+                    SubAct::Unfold(key) => unfold = Some(key),
+                    SubAct::Pick => {
+                        app.asm.sel = vec![id];
+                        app.asm.sel_mate = None;
+                        app.asm.scene_dirty = true;
+                    }
+                    SubAct::Open => open = Some(id),
+                }
+            }
+        }
+    }
+    if let Some(key) = unfold {
+        if !app.asm.open_subs.remove(&key) {
+            app.asm.open_subs.insert(key);
+        }
     }
     if let Some((gid, nm)) = rename {
         // one undo step per rename, not per letter
@@ -1499,35 +1867,111 @@ fn instances(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// What a click in a sub-assembly's unfolded rows asks for.
+enum SubAct {
+    Unfold((usize, u64)),
+    /// Select the top-level instance they belong to.
+    Pick,
+    /// Open the sub-assembly (double-click).
+    Open,
+}
+
+/// The instances inside sub-assembly `k`, under its row: shown, not edited here (they belong to its own tab).
+fn sub_rows(app: &App, ui: &mut Ui, k: usize, depth: u8, top: u64) -> Option<SubAct> {
+    let a = app.ws.assemblies.get(k)?;
+    let mut act = None;
+    for x in &a.instances {
+        let (base, sfx) = split_suffix(&x.name);
+        let open = x.sub.is_some() && app.asm.open_subs.contains(&(k, x.id));
+        let mut row = crate::tree_ui::Row::new(if x.sub.is_some() { "assembly" } else { "part" }, base).suffix(sfx).depth(depth).dim(x.hidden);
+        if x.sub.is_some() {
+            row = row.fold(open);
+        }
+        let out = row.show(ui);
+        if out.fold_clicked {
+            act = Some(SubAct::Unfold((k, x.id)));
+        } else if out.resp.double_clicked() {
+            act = Some(SubAct::Open);
+        } else if out.resp.clicked() {
+            act = Some(SubAct::Pick);
+        }
+        let _ = top;
+        if let (true, Some(kk)) = (open, x.sub) {
+            if depth < 6 {
+                if let Some(o) = sub_rows(app, ui, kk, depth + 1, top) {
+                    act = Some(o);
+                }
+            }
+        }
+    }
+    act
+}
+
+/// "Bracket <2>" → ("Bracket", "<2>"): the instance number shown muted.
+fn split_suffix(name: &str) -> (&str, &str) {
+    match name.rfind(" <") {
+        Some(i) if name.ends_with('>') => (&name[..i], &name[i + 1..]),
+        _ => (name, ""),
+    }
+}
+
 fn mates(app: &mut App, ui: &mut Ui) {
     let Some(a) = asm(app) else { return };
     if a.mates.is_empty() {
-        ui.label(RichText::new("Pick a mate type in the toolbar").color(theme::muted()).size(12.0));
+        crate::tree_ui::hint(ui, 0, "Pick a mate type in the toolbar (or +), then a face or edge on each of two parts.");
         return;
     }
-    // a mate still being picked says so
-    let rows: Vec<(u64, String, MateKind, bool)> =
-        a.mates.iter().map(|m| (m.id, if m.a.is_none() || m.b.is_none() { format!("{} · picking…", m.name) } else { m.name.clone() }, m.kind, m.suppressed)).collect();
+    let filter = app.asm.filter.clone();
+    let inst_name = |c: &Option<Connector>| c.as_ref().and_then(|c| a.instance(c.inst)).map(|x| split_suffix(&x.name).0.to_string());
+    // (id, name, kind, suppressed, picking, joins)
+    let rows: Vec<(u64, String, MateKind, bool, bool, String)> = a
+        .mates
+        .iter()
+        .filter(|m| crate::tree_ui::matches(&filter, &[&m.name, m.kind.label()]))
+        .map(|m| {
+            let joins = match (inst_name(&m.a), inst_name(&m.b)) {
+                (Some(x), Some(y)) => format!("{x} ↔ {y}"),
+                _ => "picking…".to_string(),
+            };
+            (m.id, m.name.clone(), m.kind, m.suppressed, m.a.is_none() || m.b.is_none(), joins)
+        })
+        .collect();
     let mut action = None;
-    for (id, name, kind, suppressed) in rows {
+    for (id, name, kind, suppressed, picking, joins) in rows {
         let failed = app.asm.failed.contains(&id);
+        let lost = app.asm.lost.contains(&id);
         let picked = match &app.asm.dialog {
             Some(d) => d.mate == id,
             None => app.asm.sel_mate == Some(id),
         };
-        let col = if failed {
-            theme::error_soft()
-        } else if suppressed {
-            theme::muted()
+        use crate::tree_ui::Status;
+        let status = if suppressed {
+            Status::Off
+        } else if picking {
+            Status::Busy
+        } else if failed {
+            Status::Error
+        } else if lost {
+            Status::Warn
         } else {
-            theme::text()
+            Status::Ok
         };
-        let r = ui.add(
-            egui::Button::image_and_text(icons::image(kind.icon(), 14.0).tint(col), RichText::new(&name).size(12.5).color(col))
-                .selected(picked)
-                .min_size(egui::vec2(ui.available_width(), 20.0)),
-        );
-        let r = if failed { r.on_hover_text("This mate can't be satisfied") } else { r };
+        let out = crate::tree_ui::Row::new(kind.icon(), &name)
+            .meta(&joins)
+            .meta_share(0.36)
+            .status(Some(status))
+            .selected(picked)
+            .struck(suppressed)
+            .error(failed && !suppressed)
+            .show(ui);
+        let tip = if failed {
+            format!("{} mate, can't be satisfied: {joins}", kind.label())
+        } else if lost {
+            format!("{} mate: the face or edge it was placed on is gone", kind.label())
+        } else {
+            format!("{} mate: {joins}", kind.label())
+        };
+        let r = out.resp.on_hover_text(tip);
         if r.clicked() {
             app.asm.sel_mate = Some(id);
             app.asm.sel.clear();
@@ -1750,32 +2194,53 @@ fn measure_window(app: &mut App, ui: &Ui, rect: egui::Rect) {
 fn bom_ui(app: &mut App, ui: &mut Ui) {
     let Some(a) = asm(app) else { return };
     let rows = bom(app, a);
+    let total: f64 = rows.iter().filter_map(|r| r.mass.map(|m| m * r.qty as f64)).sum();
+    let summary = if total > 0.0 { format!("{} g", crate::expr::trim(total, 1)) } else { String::new() };
+    let (_, slot) = crate::tree_ui::header(ui, "Bill of materials", Some(rows.len()), &summary, None, None, 24.0);
+    let mut export = false;
+    if let Some(slot) = slot {
+        crate::tree_ui::in_slot(ui, slot, |ui| {
+            if crate::tree_ui::icon_button(ui, "export", "Export CSV…", !rows.is_empty()).clicked() {
+                export = true;
+            }
+        });
+    }
+    ui.add_space(4.0);
     if rows.is_empty() {
-        ui.label(RichText::new("Empty").color(theme::muted()).size(12.0));
+        crate::tree_ui::hint(ui, 0, "Insert parts to list them here.");
         return;
     }
     let any_stock = rows.iter().any(|r| !r.stock.is_empty());
-    egui::Grid::new("bom").num_columns(if any_stock { 5 } else { 4 }).striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
-        for h in ["#", "Part", "Qty", "Material", "Stock"].into_iter().take(if any_stock { 5 } else { 4 }) {
-            ui.label(RichText::new(h).color(theme::muted()).size(11.5));
-        }
-        ui.end_row();
-        for r in &rows {
-            ui.label(RichText::new(r.item.to_string()).size(12.0));
-            ui.label(RichText::new(&r.name).size(12.0));
-            ui.label(RichText::new(r.qty.to_string()).size(12.0));
-            ui.label(RichText::new(if r.material.is_empty() { "—" } else { &r.material }).size(12.0));
+    let any_mass = rows.iter().any(|r| r.mass.is_some());
+    egui::ScrollArea::horizontal().id_salt("bom-x").show(ui, |ui| {
+        egui::Grid::new("bom").striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+            let mut heads = vec!["#", "Part", "Qty", "Material"];
+            if any_mass {
+                heads.push("Mass");
+            }
             if any_stock {
-                ui.label(RichText::new(if r.stock.is_empty() { "—" } else { &r.stock }).size(12.0));
+                heads.push("Stock");
+            }
+            for h in heads {
+                ui.label(RichText::new(h).color(theme::muted()).size(11.5));
             }
             ui.end_row();
-        }
+            for r in &rows {
+                ui.label(RichText::new(r.item.to_string()).size(12.0).color(theme::muted()));
+                ui.label(RichText::new(&r.name).size(12.0));
+                ui.label(RichText::new(r.qty.to_string()).size(12.0));
+                ui.label(RichText::new(if r.material.is_empty() { "—" } else { &r.material }).size(12.0));
+                if any_mass {
+                    ui.label(RichText::new(r.mass.map(|m| format!("{} g", crate::expr::trim(m, 1))).unwrap_or("—".into())).size(12.0));
+                }
+                if any_stock {
+                    ui.label(RichText::new(if r.stock.is_empty() { "—" } else { &r.stock }).size(12.0));
+                }
+                ui.end_row();
+            }
+        });
     });
-    let total: f64 = rows.iter().filter_map(|r| r.mass.map(|m| m * r.qty as f64)).sum();
-    if total > 0.0 {
-        ui.label(RichText::new(format!("Total mass {} g", crate::expr::trim(total, 1))).color(theme::muted()).size(12.0));
-    }
-    if ui.button("Export CSV…").clicked() {
+    if export {
         let mut csv = String::from("Item,Part,Quantity,Material,Mass each (g),Stock\n");
         for r in &rows {
             let q = |t: &str| t.replace('"', "'");
@@ -2544,7 +3009,7 @@ fn relations(app: &mut App, ui: &mut Ui) {
     let rows: Vec<(u64, String)> = a.relations.iter().map(|r| (r.id, r.name.clone())).collect();
     let mut delete = None;
     for (id, name) in rows {
-        let r = ui.add(egui::Button::image_and_text(icons::image("relGear", 14.0).tint(theme::icon()), RichText::new(&name).size(12.5)).min_size(egui::vec2(ui.available_width(), 20.0)));
+        let r = crate::tree_ui::Row::new("relGear", &name).status(Some(crate::tree_ui::Status::Ok)).show(ui).resp;
         r.context_menu(|ui| {
             if ui.button("Delete").clicked() {
                 delete = Some(id);
