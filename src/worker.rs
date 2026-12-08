@@ -22,7 +22,17 @@ pub enum Request {
     /// All Part Studios of the workspace, for Derived features.
     SetStudios { studios: Vec<Document> },
     Interference { id: u64, items: Vec<(usize, crate::doc::BodyId, [f64; 12])> },
-    Rebuild { id: u64, tag: usize, doc: Document, skip: Vec<FeatId> },
+    Rebuild {
+        id: u64,
+        tag: usize,
+        doc: Document,
+        skip: Vec<FeatId>,
+        /// Of `skip`, the features the kernel was stopped on for taking too long, and the limit (s).
+        #[serde(default)]
+        slow: Vec<FeatId>,
+        #[serde(default)]
+        limit: u64,
+    },
     Export { id: u64, doc: Document, format: String, path: String },
     /// An assembly's placed parts as STEP (Part Studios from SetStudios), fused into one body with `single_body`.
     ExportAssembly { id: u64, items: Vec<kernel::AsmExportItem>, name: String, path: String, single_body: bool },
@@ -52,14 +62,26 @@ pub fn worker_main() {
     // comes back as a feature error instead of killing the worker, which would otherwise be
     // respawned only to crash again on the same rebuild
     opencascade_sys::extra::ex_catch_signals();
-    let stdin = std::io::stdin();
+    die_with_parent();
+    // requests are read on a thread of their own, so that the end of input (the editor or agent that
+    // started this worker has gone, however it ended) stops the worker even in the middle of a boolean
+    // that never finishes; otherwise it went on at full speed with nobody waiting (VTOL report)
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+        exit_now();
+    });
     let send = |r: &Reply| {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{TAG}{}", serde_json::to_string(r).unwrap_or_default());
         let _ = out.flush();
     };
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    for line in rx {
         let Ok(req) = serde_json::from_str::<Request>(&line) else { continue };
         match req {
             Request::Ping => send(&Reply::Ready),
@@ -72,7 +94,10 @@ pub fn worker_main() {
                     *s = studios;
                 }
             }
-            Request::Rebuild { id, tag, doc, skip } => {
+            Request::Rebuild { id, tag, doc, skip, slow, limit } => {
+                if let Ok(mut s) = kernel::SLOW.lock() {
+                    *s = (slow, limit);
+                }
                 let result = kernel::rebuild(&doc, &skip, |f| send(&Reply::Progress { id, feature: f }));
                 send(&Reply::Rebuilt { id, tag, result });
             }
@@ -98,6 +123,53 @@ pub fn worker_main() {
             }
         }
     }
+}
+
+/// Exit at once, without running destructors (other threads may be deep inside OpenCascade).
+fn exit_now() -> ! {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        unsafe { _exit(0) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
+}
+
+/// Stop when the process that started the worker is gone, also when it was killed outright. The end of
+/// stdin (watched in `worker_main`) covers every platform; on Unix the parent's pid is watched too, in case
+/// the pipe outlives it. (Not PR_SET_PDEATHSIG: that fires when the *thread* that started the worker
+/// ends, and a script's session can be made on a thread that finishes before the session does.)
+fn die_with_parent() {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn getppid() -> i32;
+        }
+        let parent = unsafe { getppid() };
+        std::thread::spawn(move || {
+            loop {
+                if unsafe { getppid() } != parent {
+                    exit_now();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    }
+}
+
+/// How long one feature may take before the worker is stopped and the feature skipped with an error
+/// (`RCAD_FEATURE_TIMEOUT` seconds, 0 for no limit; at least `RCAD_KERNEL_TIMEOUT` when that is set).
+pub fn feature_limit() -> Option<std::time::Duration> {
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let secs = match env("RCAD_FEATURE_TIMEOUT") {
+        Some(0) => return None,
+        Some(s) => s,
+        None => 300.max(env("RCAD_KERNEL_TIMEOUT").unwrap_or(0)),
+    };
+    Some(std::time::Duration::from_secs(secs))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +222,7 @@ pub struct KernelClient {
     /// Features that crashed the worker: (part studio, feature, fingerprint of the feature and
     /// everything before it). They stay skipped until that changes, so later rebuilds don't
     /// crash on them again.
-    crashed: Vec<(usize, FeatId, u64)>,
+    crashed: Vec<(usize, FeatId, u64, bool)>,
     /// Last Part Studio list sent, re-sent when the worker restarts.
     studios: Vec<Document>,
     studios_json: String,
@@ -165,6 +237,11 @@ pub struct KernelClient {
     cache_rx: Receiver<(u64, Option<RebuildResult>)>,
     /// Rebuilds in flight whose result a cached one has replaced.
     dropped: Vec<u64>,
+    /// The longest one feature may take (`feature_limit`), and when the worker last showed progress.
+    pub limit: Option<std::time::Duration>,
+    active_at: std::time::Instant,
+    /// A rebuild given up on (see `on_exit`), for whoever waits for it.
+    failure: Option<String>,
 }
 
 impl KernelClient {
@@ -206,6 +283,9 @@ impl KernelClient {
             cache_tx,
             cache_rx,
             dropped: vec![],
+            limit: feature_limit(),
+            active_at: std::time::Instant::now(),
+            failure: None,
         }
     }
 
@@ -359,18 +439,24 @@ impl KernelClient {
     }
 
     fn start(&mut self, tag: usize, doc: Document, mut skip: Vec<FeatId>) {
-        self.crashed.retain(|(t, f, h)| *t != tag || fingerprint(&doc, *f) == Some(*h));
-        for (t, f, _) in &self.crashed {
+        self.crashed.retain(|(t, f, h, _)| *t != tag || fingerprint(&doc, *f) == Some(*h));
+        let mut slow = vec![];
+        for (t, f, _, s) in &self.crashed {
             if *t == tag && !skip.contains(f) {
                 skip.push(*f);
+            }
+            if *t == tag && *s {
+                slow.push(*f);
             }
         }
         let id = self.next_id;
         self.next_id += 1;
         self.inflight_key = if skip.is_empty() { self.cache_key(&doc) } else { 0 };
-        self.send(&Request::Rebuild { id, tag, doc: doc.clone(), skip: skip.clone() });
+        let limit = self.limit.map_or(0, |l| l.as_secs());
+        self.send(&Request::Rebuild { id, tag, doc: doc.clone(), skip: skip.clone(), slow, limit });
         self.inflight = Some((id, tag, doc, skip, None));
         self.state = KernelState::Busy;
+        self.active_at = std::time::Instant::now();
     }
 
     pub fn project<V: Into<kernel::ProjReq>>(&mut self, tag: usize, key: String, doc: &Document, views: Vec<V>) {
@@ -439,7 +525,9 @@ impl KernelClient {
                 Ev::Reply(Reply::Progress { id, feature }) => {
                     if let Some(f) = &mut self.inflight {
                         if f.0 == id {
-                            f.4 = Some(feature);
+                            // 0: the features are done, the parts are being meshed
+                            f.4 = (feature != 0).then_some(feature);
+                            self.active_at = std::time::Instant::now();
                         }
                     }
                 }
@@ -462,45 +550,70 @@ impl KernelClient {
                     }
                 }
                 Ev::Exited => {
-                    self.crashes += 1;
-                    if let Some(mut p) = self.proc.take() {
-                        let _ = p.child.kill();
-                        let _ = p.child.wait();
-                    }
-                    if let Some((_, path)) = self.export.take() {
-                        out.push(Outcome::Exported(Some("the kernel crashed while exporting".into()), path));
-                    }
-                    if self.querying.take().is_some() {
-                        out.push(Outcome::Queried(Err("the kernel crashed during the query".into())));
-                    }
-                    // (a stale request is not retried)
-                    let stale_before = self.stale_before;
-                    let retry = self.inflight.take().filter(|f| f.0 >= stale_before && !self.dropped.contains(&f.0));
-                    if self.crashes > 50 {
-                        self.state = KernelState::Error;
-                        return out;
-                    }
-                    self.state = KernelState::Loading;
-                    self.spawn();
-                    if let Some((_, tag, doc, mut skip, running)) = retry {
-                        // retry without the feature that crashed, unless a newer request is waiting
-                        if let Some(f) = running {
-                            skip.push(f);
-                            if let Some(h) = fingerprint(&doc, f) {
-                                self.crashed.push((tag, f, h));
-                            }
-                        }
-                        let newer = self.queued.iter().position(|q| q.0 == tag).map(|i| self.queued.remove(i).1);
-                        match newer {
-                            Some(d) => self.start(tag, d, vec![]),
-                            None => self.start(tag, doc, skip),
-                        }
-                    }
+                    self.on_exit(false, &mut out);
                     break;
                 }
             }
         }
+        // a feature that has run longer than the limit: stop the worker and carry on without it
+        if let (Some(limit), Some(f)) = (self.limit, &self.inflight) {
+            if self.active_at.elapsed() > limit {
+                log::warn!("feature {:?} of Part Studio {} took longer than {limit:?}: restarting the kernel", f.4, f.1);
+                self.on_exit(true, &mut out);
+            }
+        }
         out
+    }
+
+    /// The worker exited (crashed), or is stopped here (`slow`: the feature running took too long). The
+    /// rebuild in flight is tried again without the feature it was on, which stays skipped until it changes.
+    fn on_exit(&mut self, slow: bool, out: &mut Vec<Outcome>) {
+        if !slow {
+            self.crashes += 1;
+        }
+        if let Some(mut p) = self.proc.take() {
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+        }
+        let secs = self.limit.map_or(0, |l| l.as_secs());
+        let what = if slow { format!("the kernel was stopped after {secs} s without finishing") } else { "the kernel crashed".to_string() };
+        if let Some((_, path)) = self.export.take() {
+            out.push(Outcome::Exported(Some(format!("{what} while exporting")), path));
+        }
+        if self.querying.take().is_some() {
+            out.push(Outcome::Queried(Err(format!("{what} during the query"))));
+        }
+        // (a stale request is not retried)
+        let stale_before = self.stale_before;
+        let retry = self.inflight.take().filter(|f| f.0 >= stale_before && !self.dropped.contains(&f.0));
+        if self.crashes > 50 {
+            self.state = KernelState::Error;
+            return;
+        }
+        self.state = KernelState::Loading;
+        self.spawn();
+        if let Some((_, tag, doc, mut skip, running)) = retry {
+            // retry without the feature that crashed, unless a newer request is waiting
+            match running {
+                Some(f) => {
+                    skip.push(f);
+                    if let Some(h) = fingerprint(&doc, f) {
+                        self.crashed.push((tag, f, h, slow));
+                    }
+                }
+                // stopped after the features, while meshing: trying again would only take as long
+                None if slow => {
+                    self.failure = Some(format!("{what} while meshing the parts of Part Studio {}", tag + 1));
+                    return;
+                }
+                None => {}
+            }
+            let newer = self.queued.iter().position(|q| q.0 == tag).map(|i| self.queued.remove(i).1);
+            match newer {
+                Some(d) => self.start(tag, d, vec![]),
+                None => self.start(tag, doc, skip),
+            }
+        }
     }
 }
 
@@ -519,19 +632,29 @@ impl KernelClient {
     fn wait_for<T>(&mut self, mut pick: impl FnMut(Outcome) -> Option<T>) -> Result<T, String> {
         let start = std::time::Instant::now();
         // RCAD_KERNEL_TIMEOUT (seconds): the phone app's background builds allow longer, for a first
-        // import of a big STEP file
+        // import of a big STEP file. A rebuild counts from its last progress (each feature has its own
+        // limit, `feature_limit`), so a long Part Studio that keeps going is not cut off.
         let limit = std::env::var("RCAD_KERNEL_TIMEOUT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(600);
+        self.failure = None;
         loop {
             for o in self.poll() {
                 if let Some(t) = pick(o) {
                     return Ok(t);
                 }
             }
+            if let Some(e) = self.failure.take() {
+                return Err(e);
+            }
             if self.state == KernelState::Error {
                 return Err("the modelling kernel keeps crashing".into());
             }
-            if start.elapsed() > std::time::Duration::from_secs(limit) {
-                return Err("the kernel timed out".into());
+            let since = if self.inflight.is_some() { start.max(self.active_at) } else { start };
+            if since.elapsed() > std::time::Duration::from_secs(limit) {
+                // stop it, so that the next request doesn't wait behind this one
+                let mut out = vec![];
+                self.on_exit(true, &mut out);
+                self.failure = None;
+                return Err(format!("the kernel timed out after {limit} s and was restarted"));
             }
             std::thread::sleep(std::time::Duration::from_millis(3));
         }

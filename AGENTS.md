@@ -58,6 +58,10 @@ the program), which Claude Code picks up when it runs in that folder; it starts
   negative radius is an error that says what was meant, e.g.
   `extrude has no param 'dept'; did you mean 'depth'?`. `feature_defaults`
   gives any feature kind's params and their defaults.
+- A feature the kernel doesn't finish within 300 s (`RCAD_FEATURE_TIMEOUT`,
+  in seconds; 0 for no limit) is stopped: it fails with an error saying so and
+  stays skipped until it or what it depends on changes, and the script carries
+  on. The kernel worker process ends with the program that started it.
 - A call that leaves a feature failing (a fillet too big for its edge, say)
   keeps it, as the editor does, but its result has `"ok": false` and
   `new_errors`, MCP marks it `isError`, and `run` counts the step as failed.
