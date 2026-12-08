@@ -75,6 +75,8 @@ pub struct Session {
     /// The last FEA solve, keyed by its study and the Part Studio it analyses: render_simulation after
     /// solve_simulation (one picture per field or mode) reuses it instead of meshing and solving again.
     pub(crate) fea_cache: Option<(u64, crate::fea::Study, std::sync::Arc<crate::fea::Outcome>)>,
+    /// The last flow study solved (by its cache key).
+    pub(crate) flow_cache: Option<(u64, std::sync::Arc<crate::cfd::study::FlowResult>)>,
     /// Build-cache keys (`build_cache`) of the Part Studios as they were opened or last saved: their built
     /// geometry is kept on disk, so the next session that opens the same document reads it back instead of
     /// rebuilding. Studios changed since are built as usual and not kept (as in the editor).
@@ -127,6 +129,7 @@ impl Session {
             cam_cache: HashMap::new(),
             sim_cache: HashMap::new(),
             fea_cache: None,
+            flow_cache: None,
             saved_keys: Default::default(),
             defer: false,
             dirty: false,

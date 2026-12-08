@@ -45,6 +45,9 @@ ring = "0.17"
 # client-certificate TLS for the McMaster-Carr API (the same rustls ureq uses, ring only)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
+# the flow solver's GPU compute (the same wgpu eframe draws with)
+wgpu = "30"
+pollster = "1"
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 
 # pictures and files pasted into the Claude chat
