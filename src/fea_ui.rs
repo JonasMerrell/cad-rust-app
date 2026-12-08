@@ -486,6 +486,7 @@ fn not_ready(s: &Study) -> Option<&'static str> {
         return None;
     }
     Some(match (s.mode, s.analysis) {
+        (_, Analysis::Flow) => "Flow studies are set up and solved with the agent's simulation tools for now; their view here comes next.",
         (fea::SimMode::Advanced, _) => "Add a support (a boundary condition that holds the part) to solve.",
         (_, Analysis::Transient) => "Add a load to solve.",
         _ => "Hold the part with a support and add a load to solve.",
@@ -524,6 +525,9 @@ fn ram() -> Option<f64> {
 /// Whether a study has what its analysis needs before it is worth meshing: static needs a support and a
 /// load, transient a load; modal works on its own (free-free).
 fn ready(s: &Study) -> bool {
+    if s.analysis == Analysis::Flow {
+        return false;
+    }
     if s.mode == fea::SimMode::Advanced {
         return s.advanced.bcs.iter().any(|b| !b.suppressed && b.bc.holds() && !b.faces.is_empty());
     }
@@ -533,6 +537,7 @@ fn ready(s: &Study) -> bool {
         Analysis::Static => held && loaded,
         Analysis::Transient => loaded,
         Analysis::Modal => true,
+        Analysis::Flow => false,
     }
 }
 
@@ -813,6 +818,7 @@ fn study_ui(app: &mut App, ui: &mut Ui) {
                     Analysis::Static => "Deflection and stress under steady loads",
                     Analysis::Modal => "Natural frequencies and how the part vibrates at each",
                     Analysis::Transient => "How the part moves over time when loads change suddenly, strike or shake it",
+                    Analysis::Flow => "Air or water flowing through or round the parts",
                 };
                 ui.selectable_value(&mut s.analysis, a, a.label()).on_hover_text(tip);
             }

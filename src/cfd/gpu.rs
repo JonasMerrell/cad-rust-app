@@ -19,6 +19,9 @@ fn unrolled(src: &str) -> String {
                     let o = super::opp(k);
                     for l in b.iter() {
                         let l = l
+                            .replace("$mxu", &format!("{}u", super::mirror(k, 0)))
+                            .replace("$myu", &format!("{}u", super::mirror(k, 1)))
+                            .replace("$mzu", &format!("{}u", super::mirror(k, 2)))
                             .replace("$ku", &format!("{k}u"))
                             .replace("$ou", &format!("{o}u"))
                             .replace("$k", &k.to_string())
@@ -119,7 +122,7 @@ struct Params {
     nu: f32,
     smag: f32,
     stride: u32,
-    pad: u32,
+    bulk: f32,
     force: [f32; 4],
 }
 
@@ -168,8 +171,17 @@ impl Gpu {
         let gx = groups_total.min(c.limits.max_compute_workgroups_per_dimension).max(1);
         let gy = groups_total.div_ceil(gx).max(1);
         let m = t.model;
-        let params =
-            Params { nx: t.n[0], ny: t.n[1], nz: t.n[2], n: n as u32, nu: m.nu, smag: m.smagorinsky, stride: gx * GROUP, pad: 0, force: [m.force[0], m.force[1], m.force[2], 0.0] };
+        let params = Params {
+            nx: t.n[0],
+            ny: t.n[1],
+            nz: t.n[2],
+            n: n as u32,
+            nu: m.nu,
+            smag: m.smagorinsky,
+            stride: gx * GROUP,
+            bulk: m.bulk,
+            force: [m.force[0], m.force[1], m.force[2], 0.0],
+        };
         use wgpu::util::DeviceExt;
         let pbuf =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("cfd params"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });

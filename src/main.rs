@@ -133,7 +133,7 @@ mod sketcher;
 mod stdparts;
 mod stock_parts;
 mod stock_size;
-// the flow solver: used by the Simulation tab and its tools from the next step on
+// the flow solver (Simulation tabs with analysis flow); parts of it are for the tab's view, next
 #[allow(dead_code)]
 mod cfd;
 mod gsim;

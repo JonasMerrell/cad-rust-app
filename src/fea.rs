@@ -21,6 +21,8 @@ pub enum Analysis {
     Modal,
     /// Response over time to loads that change (shock, impact, vibration).
     Transient,
+    /// Air or water flowing through or round the parts (`Study::flow`, solved by `cfd`).
+    Flow,
 }
 
 impl Analysis {
@@ -30,6 +32,7 @@ impl Analysis {
             Analysis::Static => "Static",
             Analysis::Modal => "Modal (vibration)",
             Analysis::Transient => "Transient (dynamic)",
+            Analysis::Flow => "Flow (CFD)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -37,10 +40,11 @@ impl Analysis {
             Analysis::Static => "static",
             Analysis::Modal => "modal",
             Analysis::Transient => "transient",
+            Analysis::Flow => "flow",
         }
     }
     pub fn from_key(k: &str) -> Option<Analysis> {
-        Analysis::ALL.into_iter().find(|a| a.key() == k)
+        Analysis::ALL.into_iter().chain([Analysis::Flow]).find(|a| a.key() == k)
     }
 }
 
@@ -310,6 +314,9 @@ pub struct Study {
     /// None: solid and isotropic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print: Option<crate::fea_print::Print>,
+    /// The flow study's settings (analysis `flow`).
+    #[serde(default, skip_serializing_if = "crate::cfd::study::Flow::is_default")]
+    pub flow: crate::cfd::study::Flow,
     #[serde(default)]
     pub next_id: u64,
 }
@@ -349,6 +356,7 @@ impl Default for Study {
             transient: Transient::default(),
             loss_factors: Default::default(),
             print: None,
+            flow: Default::default(),
             next_id: 1,
         }
     }
@@ -805,7 +813,7 @@ pub fn estimate_cost(study: &Study, thickness: f64, nodes: f64, meshed: bool) ->
     let mut bytes = 1.46e9 * f.powf(1.47) * mem_k;
     let secs = setup
         + match (study.mode, study.analysis) {
-            (SimMode::Advanced, _) | (_, Analysis::Static) => factor + solve,
+            (SimMode::Advanced, _) | (_, Analysis::Static) | (_, Analysis::Flow) => factor + solve,
             // shift-invert Lanczos: about 2k + 20 solves for k modes, with reorthogonalisation
             (_, Analysis::Modal) => factor + (2.0 * study.modes.max(1) as f64 + 20.0) * solve * 1.3,
             (_, Analysis::Transient) => {
@@ -828,6 +836,9 @@ pub fn mesh_input(study: &Study, input: &Input, size: f64, cancel: &dyn Fn() -> 
 
 /// Mesh the parts (or reuse `mesh`) and solve the study.
 pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn Fn(&str, f32), cancel: &dyn Fn() -> bool) -> Result<Outcome, String> {
+    if study.analysis == Analysis::Flow {
+        return Err("a flow study is solved by cfd::study::run, not the structural solver".into());
+    }
     if input.tris.is_empty() {
         return Err("No parts to analyse".into());
     }
@@ -1041,6 +1052,7 @@ pub fn run(study: &Study, input: &Input, mesh: Option<Arc<Mesh>>, progress: &dyn
     let problem = Problem { mesh: &mesh, mat, body_mats: body_mats.clone(), fixes, force, couplings: vec![], masses: vec![] };
     let free = crate::fea_solve::is_free(&problem);
     let solution = match study.analysis {
+        Analysis::Flow => unreachable!("flow studies return before meshing"),
         Analysis::Static => {
             progress("Solving", 0.3);
             let r = crate::fea_solve::static_solve(&problem, cancel)?;

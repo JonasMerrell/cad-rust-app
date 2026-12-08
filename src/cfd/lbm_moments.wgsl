@@ -8,7 +8,7 @@ struct Params {
     nu: f32,
     smag: f32,
     stride: u32,
-    pad: u32,
+    bulk: f32,
     force: vec4<f32>,
 }
 

@@ -16,10 +16,13 @@
 //! The grid wraps around on every side (periodic); a domain with ends is made by marking the cells
 //! on its border as walls, inlets or outlets.
 
+pub mod cache;
 mod cpu;
 mod gpu;
+pub mod study;
 #[cfg(test)]
 mod tests;
+pub mod voxel;
 
 use std::collections::HashMap;
 
@@ -70,6 +73,13 @@ pub const W: [f32; Q] = [
     1.0 / 36.0,
 ];
 
+/// The direction `i` reflected in a plane normal to `axis`.
+pub fn mirror(i: usize, axis: usize) -> usize {
+    let mut c = C[i];
+    c[axis] = -c[axis];
+    (0..Q).find(|&k| C[k] == c).unwrap()
+}
+
 pub const fn opp(i: usize) -> usize {
     if i == 0 {
         0
@@ -86,6 +96,11 @@ pub const FLUID: u32 = 0;
 pub const WALL: u32 = 1;
 pub const VELOCITY: u32 = 2;
 pub const PRESSURE: u32 = 3;
+/// A free-slip wall (symmetry plane): populations reflect off it like light off a mirror. Its boundary
+/// entry's first value is the wall's normal axis (0, 1, 2).
+pub const SLIP: u32 = 4;
+/// The body of walls that belong to no part (outside an internal flow): no force is measured on them.
+pub const NO_BODY: u32 = 0xff_ffff;
 /// No boundary entry (a fluid cell with only fluid neighbours).
 pub const NONE: u32 = u32::MAX;
 
@@ -98,11 +113,15 @@ pub struct Model {
     pub smagorinsky: f32,
     /// Body force per unit volume (drives periodic channels; gravity for buoyancy later).
     pub force: [f32; 3],
+    /// Relaxation time of the stress's trace, which sets the bulk viscosity (0: the same as the shear
+    /// one). 1 damps sound waves (from a sudden start, bouncing between the domain's ends) strongly
+    /// without touching the incompressible flow.
+    pub bulk: f32,
 }
 
 impl Default for Model {
     fn default() -> Self {
-        Model { nu: 1.0 / 6.0, smagorinsky: 0.0, force: [0.0; 3] }
+        Model { nu: 1.0 / 6.0, smagorinsky: 0.0, force: [0.0; 3], bulk: 0.0 }
     }
 }
 
@@ -155,6 +174,10 @@ impl Setup {
     /// The cell is a moving wall (inlet, lid) with the velocity of boundary entry `bc`.
     pub fn set_velocity(&mut self, i: usize, bc: u32) {
         self.flags[i] = VELOCITY | (bc << 8);
+    }
+    /// The cell is a free-slip wall (symmetry plane) normal to the axis of boundary entry `bc` (its first value).
+    pub fn set_slip(&mut self, i: usize, bc: u32) {
+        self.flags[i] = SLIP | (bc << 8);
     }
     /// The cell is an opening at the density of boundary entry `bc` (pressure `ρ / 3`).
     pub fn set_pressure(&mut self, i: usize, bc: u32) {
@@ -330,7 +353,7 @@ impl Solver {
         };
         let mut out: Vec<[f64; 3]> = Vec::new();
         for f in raw.iter().take(self.bcells.len()) {
-            if f[3] < 0.0 {
+            if f[3] < 0.0 || f[3] as u32 >= NO_BODY {
                 continue;
             }
             let b = f[3] as usize;

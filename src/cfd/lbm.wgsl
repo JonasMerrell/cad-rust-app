@@ -10,7 +10,8 @@ struct Params {
     smag: f32,
     // threads per row of the dispatch grid (workgroups along x times 64)
     stride: u32,
-    pad: u32,
+    // relaxation time of the trace (bulk viscosity); 0: the shear one
+    bulk: f32,
     force: vec4<f32>,
 }
 
@@ -141,6 +142,17 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let v = bc[fl >> 8u];
                 let cu = dot($c, ux);
                 f[$k] = -own[$o] + 2.0 * $w * v.w * (1.0 + 4.5 * cu * cu - 1.5 * dot(ux, ux));
+            } else if kind == 4u {
+                // free slip: the population that left the cell beside this one (along the wall) towards
+                // the wall, reflected ($mx/$my/$mz: this direction mirrored in x, y or z)
+                let ax = u32(bc[fl >> 8u].x);
+                let m = select(select($mzu, $myu, ax == 1u), $mxu, ax == 0u);
+                let ty = pick(select(-$cx, 0, ax == 0u), x, xm, xp) + P.nx * (pick(select(-$cy, 0, ax == 1u), y, ym, yp) + P.ny * pick(select(-$cz, 0, ax == 2u), z, zm, zp));
+                if (flags[ty] & 0xffu) == 0u {
+                    f[$k] = fa[m * n + ty] + WT[m];
+                } else {
+                    f[$k] = fa[m * n + i] + WT[m];
+                }
             } else {
                 f[$k] = own[$o];
             }
@@ -180,6 +192,8 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         tau = 0.5 * (tau0 + sqrt(tau0 * tau0 + 18.0 * 1.41421356 * P.smag * P.smag * qn / rho));
     }
     let keep = 1.0 - 1.0 / tau;
+    // the trace (bulk) part relaxes on its own time: a high bulk viscosity damps sound waves
+    let keep_b = select(keep, 1.0 - 1.0 / P.bulk, P.bulk > 0.0);
     let tr = (pd.x + pd.y + pd.z) / 3.0;
     let guo = 1.0 - 0.5 / tau;
     //#for k
@@ -188,7 +202,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         let qp = dot(c * c, pd) + 2.0 * dot(vec3<f32>(c.x * c.y, c.x * c.z, c.y * c.z), po) - tr;
         let s = guo * $w * dot(3.0 * (c - u) + 9.0 * dot(c, u) * c, fo);
         // the non-equilibrium part keeps its first moment, -F/2 (Guo's scheme), and its second (Π)
-        fb[$ku * n + i] = eq[$k] + keep * $w * (4.5 * qp - 1.5 * dot(c, fo)) + s - $w;
+        fb[$ku * n + i] = eq[$k] + $w * (4.5 * (keep * qp + (keep_b - keep) * tr * (dot(c, c) - 1.0)) - 1.5 * keep * dot(c, fo)) + s - $w;
     }
     //#end
 }
