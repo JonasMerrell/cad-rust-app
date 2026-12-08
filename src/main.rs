@@ -142,6 +142,7 @@ mod gsim;
 mod stdparts_ui;
 mod text;
 mod theme;
+mod tree_ui;
 mod units_switch;
 mod value_step;
 mod github_ui;
