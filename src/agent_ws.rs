@@ -81,12 +81,38 @@ impl Session {
         })
     }
 
+    /// Before another Part Studio becomes the active one: keep this one's build for `ensure_built`.
+    /// Only a build of the document as it is now (its key says so), not one with changes still deferred
+    /// or with features skipped after a timeout.
+    fn keep_active_build(&mut self) {
+        self.kernel.set_studios(self.ws.studios.iter().map(|s| s.doc.clone()).collect());
+        if !self.dirty && self.result.key != 0 && self.result.key == self.kernel.cache_key(&self.doc) {
+            self.built.insert(self.cur, self.result.clone());
+        } else {
+            self.built.remove(&self.cur);
+        }
+    }
+
     /// Make sure a Part Studio other than the active one has been built.
     pub(super) fn ensure_built(&mut self, studio: usize) -> R<()> {
         if studio == self.cur || self.others.contains_key(&studio) {
             return Ok(());
         }
         let doc = self.ws.studios.get(studio).ok_or_else(|| format!("no Part Studio {studio}"))?.doc.clone();
+        // as it was built while it was the active one, when nothing it is built from changed since
+        if self.built.contains_key(&studio) {
+            self.kernel.set_studios(self.ws.studios.iter().map(|s| s.doc.clone()).collect());
+            let key = self.kernel.cache_key(&doc);
+            match self.built.get(&studio).filter(|r| r.key == key) {
+                Some(r) => {
+                    self.others.insert(studio, r.clone());
+                    return Ok(());
+                }
+                None => {
+                    self.built.remove(&studio);
+                }
+            }
+        }
         let r: RebuildResult = self.kernel.rebuild_blocking(studio, &doc)?;
         self.keep_built(&r);
         self.others.insert(studio, r);
@@ -744,6 +770,7 @@ impl Session {
                 self.sync();
                 let name = a.get("name").and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| format!("Part Studio {}", self.ws.studios.len() + 1));
                 self.ws.studios.push(crate::workspace::Studio { name, doc: Document { units: self.doc.units, ..Default::default() } });
+                self.keep_active_build();
                 self.cur = self.ws.studios.len() - 1;
                 self.doc = self.ws.studios[self.cur].doc.clone();
                 self.rebuild()?;
@@ -755,6 +782,7 @@ impl Session {
                     return Err(format!("no Part Studio {i}"));
                 }
                 self.sync();
+                self.keep_active_build();
                 self.cur = i;
                 self.doc = self.ws.studios[i].doc.clone();
                 self.rebuild()?;

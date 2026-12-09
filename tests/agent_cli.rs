@@ -646,6 +646,135 @@ fn batch_builds_once_and_reports_failing_features() {
     assert!(v.get("parts").is_none() && v["part_count"] == json!(5), "{v}");
 }
 
+/// `run --defer`: a sketch on an offset plane takes the plane's frame from the document, so it waits for
+/// the build like a sketch on an origin plane (each one used to build everything before it). A plane on a
+/// built face still needs the build.
+#[test]
+fn deferred_sketches_on_offset_planes_need_no_build() {
+    let dir = scratch("defer-planes");
+    let mut steps = vec![json!({"tool": "new_document", "args": {"units": "mm"}}), json!({"tool": "set_variable", "args": {"name": "h", "expr": "12"}})];
+    // offsets from each origin plane (one by a variable, one flipped), then a plane on a plane
+    let planes = [
+        json!({"base": {"kind": "origin_plane", "plane": "Top"}, "offset": "h"}),
+        json!({"base": {"kind": "origin_plane", "plane": "Front"}, "offset": "-7.5"}),
+        json!({"base": {"kind": "origin_plane", "plane": "Right"}, "offset": "30", "flip": true}),
+        json!({"base": {"kind": "feature_plane", "feature": 1}, "offset": "h / 2"}),
+    ];
+    for (i, p) in planes.iter().enumerate() {
+        let id = 3 * i + 1;
+        steps.push(json!({"tool": "add_feature", "args": {"kind": "plane", "params": p}}));
+        steps.push(json!({"tool": "create_sketch", "args": {"plane": {"kind": "feature_plane", "feature": id}}}));
+        steps.push(json!({"tool": "sketch_add", "args": {"sketch_id": id + 1, "items": [{"type": "circle", "center": [40 * i, 60], "radius": 4}]}}));
+        steps.push(json!({"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": id + 1}], "depth": "5", "op": "new"}}}));
+    }
+    // a plane on the first part's end face: this one is only known once that part is built
+    steps.push(json!({"tool": "add_feature", "args": {"kind": "plane", "params": {"base": {"kind": "face", "point": [0, 60, 17], "normal": [0, 0, 1]}, "offset": "3"}}}));
+    steps.push(json!({"tool": "create_sketch", "args": {"plane": {"kind": "feature_plane", "feature": 13}}}));
+    std::fs::write(dir.join("planes.json"), Value::Array(steps).to_string()).unwrap();
+    let (code, every) = run_within(&dir, &["planes.json"], &[], 120);
+    assert_eq!(code, Some(0), "{every:?}");
+    let (code, deferred) = run_within(&dir, &["--defer", "planes.json"], &[], 120);
+    assert_eq!(code, Some(0), "{deferred:?}");
+    let builds: Vec<&Value> = deferred.iter().filter(|l| l["tool"] == json!("(build)")).collect();
+    assert_eq!(builds.len(), 2, "one before the sketch on the face's plane, one at the end: {deferred:?}");
+    assert_eq!(builds[0]["step"], json!(19), "{}", builds[0]);
+    // every sketch sits where it does when each call is built
+    let frames = |ls: &[Value]| ls.iter().filter(|l| l["tool"] == json!("create_sketch")).map(|l| l["result"]["frame"].clone()).collect::<Vec<_>>();
+    assert_eq!(frames(&deferred).len(), 5);
+    for (a, b) in frames(&deferred).iter().zip(&frames(&every)) {
+        for k in ["origin", "x", "y", "normal"] {
+            for j in 0..3 {
+                assert!((a[k][j].as_f64().unwrap() - b[k][j].as_f64().unwrap()).abs() < 1e-9, "{a} / {b}");
+            }
+        }
+    }
+    assert_eq!(deferred.last().unwrap()["result"]["parts"], every[every.len() - 3]["result"]["parts"]);
+}
+
+/// `run --defer`: import_file still gives the parts the names and colours of the file (it took them from
+/// the build before the import, so a deferred import left them all unnamed and grey).
+#[test]
+fn deferred_import_keeps_the_names_from_the_file() {
+    let dir = scratch("defer-import");
+    let make = json!([
+        {"tool": "new_document", "args": {}},
+        {"tool": "create_sketch", "args": {"plane": "top"}},
+        {"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "rect", "corner1": [0, 0], "corner2": [20, 10]}]}},
+        {"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": "5"}}},
+        {"tool": "set_part", "args": {"body": [2, 0], "name": "Lid", "color": "#c81e1e"}},
+        {"tool": "export", "args": {"format": "step", "path": "lid.step"}},
+    ]);
+    std::fs::write(dir.join("make.json"), make.to_string()).unwrap();
+    assert_eq!(run_within(&dir, &["make.json"], &[], 120).0, Some(0));
+    let import = json!([
+        {"tool": "new_document", "args": {}},
+        {"tool": "import_file", "args": {"path": "lid.step"}},
+        {"tool": "save_document", "args": {"path": "imported.json"}},
+    ]);
+    std::fs::write(dir.join("import.json"), import.to_string()).unwrap();
+    for flags in [vec![], vec!["--defer", "--no-parts"]] {
+        let mut args = flags.clone();
+        args.push("import.json");
+        let (code, lines) = run_within(&dir, &args, &[], 120);
+        assert_eq!(code, Some(0), "{lines:?}");
+        let r = &lines.iter().find(|l| l["tool"] == json!("import_file")).unwrap()["result"];
+        assert_eq!(r["named_from_file"], json!(1), "{flags:?}: {r}");
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("imported.json")).unwrap()).unwrap();
+        let part = &doc["studios"][0]["doc"]["parts"]["1:0"];
+        assert_eq!(part["name"], json!("Lid"), "{flags:?}: {doc}");
+        assert_eq!(part["color"], json!([200, 30, 30]), "{flags:?}: {doc}");
+    }
+}
+
+/// A Part Studio built while it was the active one is not built again for the assembly that takes its
+/// parts. The kernel resumes only the last few documents it built, so with more Part Studios than that
+/// the first assembly_insert from each early one used to build it a second time from scratch.
+#[test]
+fn part_studios_are_not_built_again_for_the_assembly() {
+    let dir = scratch("asm-rebuild");
+    let n = 8;
+    let mut steps = vec![json!({"tool": "new_document", "args": {}})];
+    for k in 0..n {
+        if k > 0 {
+            steps.push(json!({"tool": "new_part_studio", "args": {}}));
+        }
+        steps.push(json!({"tool": "create_sketch", "args": {"plane": "top"}}));
+        steps.push(json!({"tool": "sketch_add", "args": {"sketch_id": 1, "items": [{"type": "circle", "center": [0, 0], "radius": 5 + k}]}}));
+        steps.push(json!({"tool": "add_feature", "args": {"kind": "extrude", "params": {"profiles": [{"sketch": 1}], "depth": "10"}}}));
+    }
+    steps.insert(8, json!({"tool": "set_part", "args": {"body": [2, 0], "material": "ABS"}}));
+    steps.push(json!({"tool": "create_assembly", "args": {}}));
+    for k in 0..n {
+        steps.push(json!({"tool": "assembly_insert", "args": {"assembly": 0, "studio": k, "body": [2, 0]}}));
+    }
+    steps.push(json!({"tool": "assembly_info", "args": {"assembly": 0}}));
+    // the second Part Studio changes after it was built: that one is built again, and the assembly has
+    // the longer part
+    let mut changed = steps.clone();
+    changed.push(json!({"tool": "switch_part_studio", "args": {"index": 1}}));
+    changed.push(json!({"tool": "edit_feature", "args": {"id": 2, "params": {"depth": "25"}}}));
+    changed.push(json!({"tool": "switch_part_studio", "args": {"index": 7}}));
+    changed.push(json!({"tool": "assembly_info", "args": {"assembly": 0}}));
+    std::fs::write(dir.join("asm.json"), Value::Array(steps).to_string()).unwrap();
+    std::fs::write(dir.join("changed.json"), Value::Array(changed).to_string()).unwrap();
+    // CAD_TIME makes the kernel print a line for every feature it runs
+    let extrudes = |script: &str, flags: &[&str]| -> (usize, f64) {
+        let o = Command::new(exe()).arg("run").args(flags).arg(script).env("CAD_TIME", "1").current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        let last: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
+        (String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("(extrude)")).count(), last["result"]["bom"][1]["mass_g"].as_f64().unwrap())
+    };
+    for flags in [vec![], vec!["--defer", "--no-parts"]] {
+        let (runs, mass) = extrudes("asm.json", &flags);
+        assert_eq!(runs, n, "{flags:?}: each Part Studio's extrude runs once");
+        // switching back to the Part Studio builds it (the kernel no longer has it) and the edit once
+        // more; deferred, that is one build
+        let (runs, longer) = extrudes("changed.json", &flags);
+        assert_eq!(runs, n + if flags.is_empty() { 2 } else { 1 }, "{flags:?}");
+        assert!((longer / mass - 2.5).abs() < 1e-3, "{flags:?}: {mass} g, then {longer} g");
+    }
+}
+
 /// Time the scaling repro (60, 120, 240 cylinders) with and without --defer:
 /// `cargo test --release --test agent_cli scaling_bench -- --ignored --nocapture`.
 #[test]

@@ -53,6 +53,10 @@ pub struct Session {
     cur: usize,
     /// Built results of the other Part Studios, and drawing projections.
     others: HashMap<usize, RebuildResult>,
+    /// Part Studios as they were last built while active, kept when another one becomes active: a
+    /// call that needs one of them again (assembly_insert, a render of an assembly) takes it from
+    /// here when its build-cache key still matches, instead of building it a second time.
+    built: HashMap<usize, RebuildResult>,
     proj: HashMap<(usize, String), crate::kernel::ProjView>,
     /// Relative input files that aren't in the working directory are looked for here
     /// (the script's folder for `run`).
@@ -122,6 +126,7 @@ impl Session {
             ws: Default::default(),
             cur: 0,
             others: HashMap::new(),
+            built: HashMap::new(),
             proj: HashMap::new(),
             base_dir: None,
             rebuilds: 0,
@@ -237,13 +242,55 @@ impl Session {
     }
 
     /// Whether `name` can run on the document alone while rebuilds are deferred: it changes features,
-    /// sketches or variables and reads no built geometry (a sketch on a plane feature needs the plane's
-    /// frame from a build).
-    pub fn deferrable(name: &str, a: &Value) -> bool {
+    /// sketches or variables and reads no built geometry. A sketch on a plane feature needs the plane's
+    /// frame: from the document when the plane is an offset from an origin plane (`doc_plane_frame`),
+    /// else from a build.
+    pub fn deferrable(&self, name: &str, a: &Value) -> bool {
         match name {
             "set_variable" | "sketch_add" | "sketch_constrain" | "add_feature" | "edit_feature" | "delete_feature" | "feature_defaults" => true,
-            "create_sketch" => !matches!(a.get("plane"), Some(Value::Object(o)) if o.get("kind").and_then(|k| k.as_str()) == Some("feature_plane")),
+            "create_sketch" => match a.get("plane") {
+                Some(Value::Object(o)) if o.get("kind").and_then(|k| k.as_str()) == Some("feature_plane") => {
+                    o.get("feature").and_then(|f| f.as_u64()).is_some_and(|f| self.doc_plane_frame(f, 0).is_some())
+                }
+                _ => true,
+            },
             _ => false,
+        }
+    }
+
+    /// The frame of plane feature (or sketch) `id` worked out from the document alone, as the kernel
+    /// builds it: an offset plane, or a sketch, on an origin plane or on another such plane. None for
+    /// one that takes built geometry (a face, an angle about an edge, three points, …), that is
+    /// suppressed or past the rollback bar, or whose offset doesn't evaluate.
+    fn doc_plane_frame(&self, id: FeatId, depth: usize) -> Option<Frame> {
+        if depth > 32 {
+            return None;
+        }
+        let i = self.doc.features.iter().position(|f| f.id == id)?;
+        let f = &self.doc.features[i];
+        if f.suppressed || i >= self.doc.rollback_index() {
+            return None;
+        }
+        let of = |r: &Ref| match r {
+            Ref::OriginPlane { plane } => Some(plane.frame()),
+            // only a feature above this one: the kernel has built nothing later when it gets here
+            Ref::FeaturePlane { feature } if self.doc.features[..i].iter().any(|g| g.id == *feature) => self.doc_plane_frame(*feature, depth + 1),
+            _ => None,
+        };
+        match &f.op {
+            Op::Sketch { plane, .. } => of(plane),
+            Op::Plane { base, offset, mode, flip, .. } if !matches!(mode.as_str(), "angle" | "threePoint" | "normalToCurve" | "midPlane") => {
+                let mut fr = of(base.as_ref()?)?;
+                let (vars, _) = self.doc.var_values();
+                let d = crate::doc::eval(offset, crate::expr::Kind::Length, &vars, self.doc.units).ok()?;
+                let (o, n) = (DVec3::from(fr.origin), DVec3::from(fr.normal));
+                fr.origin = (o + n * d).into();
+                if *flip {
+                    fr = Frame { origin: fr.origin, x: (-DVec3::from(fr.x)).into(), y: fr.y, normal: (-n).into() };
+                }
+                Some(fr)
+            }
+            _ => None,
         }
     }
 
@@ -323,7 +370,7 @@ impl Session {
         let empty = json!({});
         let a = if a.is_null() { &empty } else { a };
         check_args(name, a)?;
-        if self.dirty && !Self::deferrable(name, a) {
+        if self.dirty && !self.deferrable(name, a) {
             // this call reads the built Part Studio: build the deferred changes first
             self.flushed = self.flush()?;
         }
@@ -380,6 +427,7 @@ impl Session {
                 self.doc = Document::default();
                 self.ws = Default::default();
                 self.cur = 0;
+                self.built.clear();
                 self.doc.units = serde_json::from_value(json!(units)).map_err(|_| "units must be mm, cm, m, in or ft")?;
                 self.path = None;
                 self.saved_keys.clear();
@@ -402,6 +450,7 @@ impl Session {
                 self.doc = ws.studios.first().map(|s| s.doc.clone()).unwrap_or_default();
                 self.ws = ws;
                 self.cur = 0;
+                self.built.clear();
                 self.kernel.cache_dirs = crate::build_cache::dirs_for(Some(std::path::Path::new(&path)));
                 crate::cam_sim_saves::set_doc(Some(std::path::Path::new(&path)));
                 self.path = Some(path.clone());
@@ -494,7 +543,12 @@ impl Session {
                 let frame = match &plane {
                     Ref::OriginPlane { plane } => plane.frame(),
                     Ref::Face { point, normal, .. } => crate::kernel::plane_frame((*point).into(), (*normal).into()),
-                    Ref::FeaturePlane { feature } => self.result.frames.get(feature).copied().ok_or("that plane has not been built")?,
+                    // with deferred changes waiting, the last build may not have this plane: `deferrable`
+                    // let the call through because the document gives its frame
+                    Ref::FeaturePlane { feature } => match self.dirty.then(|| self.doc_plane_frame(*feature, 0)).flatten() {
+                        Some(fr) => fr,
+                        None => self.result.frames.get(feature).copied().ok_or("that plane has not been built")?,
+                    },
                     _ => Frame::TOP,
                 };
                 let name = a.get("name").and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| self.doc.next_name("sketch"));
@@ -908,7 +962,11 @@ impl Session {
                 let scale = a.get("scale").map(val_str).unwrap_or_else(|| "1".into());
                 let merge = a.get("merge_faces").and_then(|m| m.as_bool()).unwrap_or(true);
                 let id = self.doc.insert(name.clone(), Op::Import { name, step: String::new(), format: format.into(), data: crate::import::pack(&bytes), scale, merge });
-                self.rebuild()?;
+                // built now even while rebuilds are deferred: the names and colours come from the built parts
+                let defer = std::mem::replace(&mut self.defer, false);
+                let built = self.rebuild();
+                self.defer = defer;
+                built?;
                 // the parts take the names and colours the file gives them
                 let named = self.doc.adopt_file_props(id, &self.result.bodies);
                 let mut v = self.status();
@@ -2204,7 +2262,7 @@ pub(crate) fn tools() -> Value {
         {"name": "printability", "description": "3D-printing check of the parts as they sit (Z up, build plate at the lowest point): area of downward faces steeper than the overhang limit (default 45° from vertical, these need supports) and of walls thinner than min_wall (default 0.8 mm), with example points.", "inputSchema": obj(json!({"overhang": {"type": "number"}, "min_wall": {"type": "number"}}), &[])},
         {"name": "send_to_slicer", "description": "Export the parts as STL and slice them with the OrcaSlicer command line (orca-slice: Jonas's fork and SimpleCore presets; the command is the app's 3D printing setting). Returns the G-code path, estimated time, filament grams and layers. Only slices: it never uploads to the printer or starts a print.", "inputSchema": obj(json!({"tolerance": {"type": "number"}, "name": {"type": "string"}, "printer": {"type": "string"}, "process": {"type": "string"}, "filament": {"type": ["string", "array"], "items": {"type": "string"}}, "lane": {"type": "integer"}, "support": {"type": "string", "enum": ["off", "normal", "tree"]}, "set": {"type": "array", "items": {"type": "string"}}, "output": {"type": "string"}}), &[])},
         {"name": "set_part", "description": "Set a part's name, color (#rrggbb or [r,g,b]), material (PLA, ABS, PETG, Nylon, ASA, PC, PLA-CF, PETG-CF, ASA-CF, PET-CF, PPS-CF, PA6-CF, PA12-CF, Aluminium 6061, Aluminium 7075, Steel, Stainless steel 303, Tungsten alloy, Urethane foam, Stainless steel, Brass, Copper, Titanium, Oak, Pine, …: gives mass in the BOM), finish (matte, satin, glossy, metal, glass), hidden, or stock {shape: auto|plate|round, standard: auto|metric|imperial (nearest standard size up) or box (bounding box plus allowances), side and face allowances mm, custom: the stock really used} for its raw stock size (stock_size, BOM).", "inputSchema": obj(json!({"body": {"type": "array"}, "name": {"type": "string"}, "color": {}, "material": {"type": "string"}, "finish": {"type": "string"}, "hidden": {"type": "boolean"}, "stock": {"type": "object"}}), &["body"])},
-        {"name": "batch", "description": "Run a list of calls [{tool, args}, ...] with the Part Studio built once instead of after each: calls that only change the document (create_sketch on an origin plane or face, sketch_add, sketch_constrain, add_feature, edit_feature, delete_feature, set_variable) are not built until a call that reads the geometry (list_geometry, render, set_parts, a sketch on a plane feature, ...) or the end of the batch. Results of the deferred calls say deferred:true instead of listing the parts; a build part way is reported as a call named (build); the result is the final status with new_errors for features the batch left failing. Stops at the first call that fails outright (stopped_at). parts:false leaves the parts list out of the results (part_count instead). Use it for long scripted builds: hundreds of add_feature calls in one batch build once. `rcad run --defer` does the same for a whole script, and --no-parts leaves the parts lists out.", "inputSchema": obj(json!({"calls": {"type": "array", "items": {"type": "object"}}, "parts": {"type": "boolean"}}), &["calls"])},
+        {"name": "batch", "description": "Run a list of calls [{tool, args}, ...] with the Part Studio built once instead of after each: calls that only change the document (create_sketch on an origin plane, a face or a plane offset from an origin plane, sketch_add, sketch_constrain, add_feature, edit_feature, delete_feature, set_variable) are not built until a call that reads the geometry (list_geometry, render, set_parts, import_file, a sketch on a plane made from a face or edge, ...) or the end of the batch. Results of the deferred calls say deferred:true instead of listing the parts; a build part way is reported as a call named (build); the result is the final status with new_errors for features the batch left failing. Stops at the first call that fails outright (stopped_at). parts:false leaves the parts list out of the results (part_count instead). Use it for long scripted builds: hundreds of add_feature calls in one batch build once. `rcad run --defer` does the same for a whole script, and --no-parts leaves the parts lists out.", "inputSchema": obj(json!({"calls": {"type": "array", "items": {"type": "object"}}, "parts": {"type": "boolean"}}), &["calls"])},
         {"name": "set_parts", "description": "set_part for many parts at once, with one rebuild: parts is a list of {body, name, color, material, finish, hidden, stock}.", "inputSchema": obj(json!({"parts": {"type": "array"}}), &["parts"])},
         {"name": "add_decal", "description": "Lay a PNG/JPEG image on a flat face (a label or logo), centred on face.point. width in mm (height keeps the image's proportions), angle turns it about the face normal. Shown in the editor; not exported.", "inputSchema": obj(json!({"image": {"type": "string"}, "face": {"type": "object"}, "width": {"type": "number"}, "angle": {"type": "number"}}), &["image", "face"])},
         {"name": "list_geometry", "description": "Faces and edges of the parts with refs ready for add_feature (fillet edges, shell faces, sketch on a face, …), plus normals, lengths and circle centres. Filters: type 'faces'|'edges', body [f,i], box [[xmin,ymin,zmin],[xmax,ymax,zmax]] (ref point inside), normal [x,y,z] (faces facing that way), planar true/false.", "inputSchema": obj(json!({"body": {"type": "array"}, "type": {"type": "string"}, "box": {"type": "array"}, "normal": {"type": "array"}, "planar": {"type": "boolean"}}), &[])},
