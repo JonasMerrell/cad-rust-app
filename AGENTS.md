@@ -12,7 +12,7 @@ Agents can drive it in two ways:
   `rcad run --stop-on-error script.json` the run stops at the first one.
   For long scripts, `--defer` builds the Part Studio only before a call that
   reads the geometry (list_geometry, render, set_parts, a sketch on a plane
-  feature, …) and at the end, printed as a step with tool `(build)`, instead
+  made from a face or edge, …) and at the end, printed as a step with tool `(build)`, instead
   of after every call; `--no-parts` leaves the parts list out of each result
   (`part_count` instead). Over MCP the `batch` tool does the same for a list
   of calls.
