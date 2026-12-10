@@ -3,9 +3,21 @@
 Python bindings to rCAD's OpenCascade kernel, its renderer and its finite elements, for
 parametric models written as Python scripts (`python model.py`, no window).
 
+Every rCAD download carries the bindings as a wheel (one per platform, for any CPython 3.10 or newer, with
+OpenCascade inside), so nothing needs compiling. Install it into the Python you'll run scripts with:
+
+    # macOS, rCAD.app in Applications
+    pip install /Applications/rCAD.app/Contents/Resources/python/cadrust-*.whl
+    # Linux or the macOS .tar.xz: the unpacked rcad folder
+    pip install rcad/python/cadrust-*.whl
+    # Windows (PowerShell), in the unzipped rcad folder
+    pip install (Get-Item rcad\python\cadrust-*.whl)
+
+Or build it from source:
+
     cd python && maturin develop --release   # into the active environment
 
-The first build compiles OpenCascade (about 20 minutes).
+The first source build compiles OpenCascade (about 20 minutes).
 
 ## Modules
 
