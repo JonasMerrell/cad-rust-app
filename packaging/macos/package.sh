@@ -3,6 +3,8 @@
 #
 #     packaging/macos/package.sh target/release/rcad macos-arm64
 #
+# (CADRUST_WHEELS=<folder> adds the cadrust Python wheel maturin wrote there: see below)
+#
 # makes rcad-macos-arm64.dmg (rCAD.app, to drag to Applications) and rcad-macos-arm64.tar.xz (the
 # program alone with the docs and examples, for the command line and AI agents).
 #
@@ -72,6 +74,25 @@ for s in 16 32 128 256 512; do
     fi
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/rcad.icns"
+# cadrust, the Python bindings: CADRUST_WHEELS is the folder maturin wrote the wheel to. The wheel goes in the
+# app's Resources/python and beside the program in the archive. With a Developer ID its library is signed for
+# real first (unpacked, signed, packed again, so the wheel's RECORD matches); otherwise the linker's ad hoc
+# signature stays
+wheel=
+if [ -n "${CADRUST_WHEELS:-}" ]; then
+    wheel=$(ls "$CADRUST_WHEELS"/cadrust-*.whl | head -n 1)
+    if [ -n "$identity" ]; then
+        python3 -m wheel unpack -d "$work/wheel" "$wheel"
+        find "$work/wheel" -name '*.so' | while read -r lib; do
+            codesign --force --timestamp --options runtime --sign "$identity" "$lib"
+        done
+        mkdir "$work/wheel-signed"
+        python3 -m wheel pack -d "$work/wheel-signed" "$work/wheel"/cadrust-*
+        wheel=$(ls "$work/wheel-signed"/cadrust-*.whl)
+    fi
+    mkdir -p "$app/Contents/Resources/python"
+    cp "$wheel" "$app/Contents/Resources/python/"
+fi
 sign_code "$app"
 codesign --verify --strict --verbose=2 "$app"
 
@@ -117,6 +138,10 @@ fi
 
 cp "$root/LICENSE" "$root/README.md" "$root/AGENTS.md" "$root/SCRIPTING.md" "$root/.mcp.json" "$work/tar/rcad/"
 cp -R "$root/examples" "$work/tar/rcad/"
+if [ -n "$wheel" ]; then
+    mkdir "$work/tar/rcad/python"
+    cp "$wheel" "$work/tar/rcad/python/"
+fi
 mkdir "$work/tar/rcad/icon"
 cp "$root/assets/icon/rcad.svg" "$root"/assets/icon/rcad-*.png "$work/tar/rcad/icon/"
 rm -f "$tarball"
