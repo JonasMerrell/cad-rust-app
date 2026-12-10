@@ -46,6 +46,18 @@ jobs:
         run: cargo build --release -p rcad-web
       - name: Test
         run: cargo test --release
+      # cadrust, the Python bindings, shipped inside each download: one abi3 wheel per platform (any CPython 3.10
+      # or newer), OpenCascade linked in statically, built on the same target dir and OCCT cache
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python wheel
+        shell: bash
+        run: |
+          python -m pip install "maturin>=1.5,<2" wheel
+          maturin build --release -m python/Cargo.toml -o wheels ${{ runner.os == 'Linux' && '--compatibility manylinux_2_35 --auditwheel skip' || '' }}
+          python -m pip install wheels/cadrust-*.whl
+          python -c "from cadrust.freecad import Part; assert abs(Part.makeBox(1, 2, 3).Volume - 6) < 1e-9"
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -55,6 +67,8 @@ jobs:
           cp LICENSE README.md AGENTS.md SCRIPTING.md .mcp.json dist/rcad/
           cp -r examples dist/rcad/
           cp packaging/linux/rcad.desktop packaging/linux/install.sh dist/rcad/
+          mkdir -p dist/rcad/python
+          cp wheels/cadrust-*.whl dist/rcad/python/
           mkdir -p dist/rcad/icon
           cp assets/icon/rcad.svg assets/icon/rcad-*.png dist/rcad/icon/
           tar -C dist -cJf rcad-${{ matrix.name }}.tar.xz rcad
@@ -96,7 +110,7 @@ jobs:
           else
             echo "::notice::macOS build signed ad hoc (no MACOS_CERTIFICATE_P12): users allow it once in System Settings"
           fi
-          packaging/macos/package.sh target/release/rcad ${{ matrix.name }}
+          CADRUST_WHEELS=wheels packaging/macos/package.sh target/release/rcad ${{ matrix.name }}
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -105,6 +119,8 @@ jobs:
           Copy-Item target/release/rcad.exe dist/rcad/rcad.exe
           Copy-Item LICENSE, README.md, AGENTS.md, SCRIPTING.md, .mcp.json dist/rcad/
           Copy-Item -Recurse examples dist/rcad/
+          New-Item -ItemType Directory -Force dist/rcad/python | Out-Null
+          Copy-Item wheels/cadrust-*.whl dist/rcad/python/
           Compress-Archive -Path dist/rcad -DestinationPath rcad-${{ matrix.name }}.zip
       - name: Trim the OpenCascade cache
         shell: bash
